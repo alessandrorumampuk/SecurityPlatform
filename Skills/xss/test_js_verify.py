@@ -934,6 +934,211 @@ def run() -> bool:
         )
     )
 
+    # --- data: protocol composition gating --------------------------------
+    sc_full = {c: 100 for c in "'\"<>/%\\;&(){}`=:+-. \t\n"}
+    c_data_html = compose("html", "", sc_full, {}, {}, fn_cap=1)
+    t.append(
+        (
+            "data: html ctx emits iframe/object/script data: candidates",
+            any(
+                'src="data:text/html,<svg onload=' in c["payload"]
+                for c in c_data_html
+            )
+            and any(
+                'src="data:text/html;base64,' in c["payload"]
+                for c in c_data_html
+            )
+            and any(
+                'src="data:text/javascript,' in c["payload"]
+                for c in c_data_html
+            )
+            and any(
+                'data="data:text/html,' in c["payload"] for c in c_data_html
+            ),
+            str(
+                [
+                    c["payload"]
+                    for c in c_data_html
+                    if "data:" in c["payload"]
+                ]
+            ),
+        )
+    )
+    c_data_iframe = compose(
+        "attr_url", '"', sc_full, {}, {},
+        fn_cap=1, url_tag="iframe", url_attr="src",
+    )
+    t.append(
+        (
+            "data: emitted for iframe src attr_url ctx",
+            any(
+                c["payload"].startswith("data:text/html,")
+                for c in c_data_iframe
+            ),
+            str(
+                [
+                    c["payload"]
+                    for c in c_data_iframe
+                    if "data:" in c["payload"]
+                ]
+            ),
+        )
+    )
+    c_data_anchor = compose(
+        "attr_url", '"', sc_full, {}, {},
+        fn_cap=1, url_tag="a", url_attr="href",
+    )
+    t.append(
+        (
+            "data: suppressed on <a href> (top-nav blocked)",
+            not any("data:" in c["payload"] for c in c_data_anchor),
+            str(
+                [
+                    c["payload"]
+                    for c in c_data_anchor
+                    if "data:" in c["payload"]
+                ]
+            ),
+        )
+    )
+    c_data_dom = compose(
+        "attr_url", "", sc_full, {}, {}, fn_cap=1, dom_url_sink=True
+    )
+    t.append(
+        (
+            "data: suppressed for DOM URL sinks (location.assign)",
+            not any("data:" in c["payload"] for c in c_data_dom),
+            str([c["payload"] for c in c_data_dom if "data:" in c["payload"]]),
+        )
+    )
+    c_data_gated = compose(
+        "html", "", sc_full, {"data_html": False, "data_js": False}, {},
+        fn_cap=1,
+    )
+    t.append(
+        (
+            "data: candidates disappear when data_html/data_js probes blocked",
+            not any("data:" in c["payload"] for c in c_data_gated),
+            str(
+                [
+                    c["payload"]
+                    for c in c_data_gated
+                    if "data:" in c["payload"]
+                ]
+            ),
+        )
+    )
+
+    # --- data: verifier grading ------------------------------------------
+    import base64 as _b64
+
+    _b64_svg = _b64.b64encode(b"<svg vvmabc onload=alert(1)>").decode()
+    for body, payload, want, label in [
+        (
+            '<iframe vvmabc src="data:text/html,<svg onload=alert(1)>"></iframe>',
+            '<iframe vvmabc src="data:text/html,<svg onload=alert(1)>"></iframe>',
+            "V",
+            "data: iframe literal html graded V",
+        ),
+        (
+            f'<iframe vvmabc src="data:text/html;base64,{_b64_svg}"></iframe>',
+            f'<iframe vvmabc src="data:text/html;base64,{_b64_svg}"></iframe>',
+            "V",
+            "data: iframe base64 html graded V",
+        ),
+        (
+            '<iframe vvmabc src="data:text/html,%3Csvg%20vvmabc%20onload%3Dalert(1)%3E"></iframe>',
+            '<iframe vvmabc src="data:text/html,%3Csvg%20vvmabc%20onload%3Dalert(1)%3E"></iframe>',
+            "V",
+            "data: iframe pct-encoded html graded V",
+        ),
+        (
+            '<script vvmabc src="data:text/javascript,alert(1)"></script>',
+            '<script vvmabc src="data:text/javascript,alert(1)"></script>',
+            "V",
+            "data: script src text/javascript graded V",
+        ),
+        (
+            '<object vvmabc data="data:text/html,<svg onload=alert(1)>"></object>',
+            '<object vvmabc data="data:text/html,<svg onload=alert(1)>"></object>',
+            "V",
+            "data: object data attr graded V",
+        ),
+        (
+            '<a vvmabc href="data:text/html,<svg onload=alert(1)>">x</a>',
+            '<a vvmabc href="data:text/html,<svg onload=alert(1)>">x</a>',
+            "R",
+            "data: on <a href> graded R (top-nav blocked)",
+        ),
+        (
+            '<form vvmabc action="data:text/html,x"><input></form>',
+            '<form vvmabc action="data:text/html,x"><input></form>',
+            "R",
+            "data: on <form action> graded R (top-nav blocked)",
+        ),
+        (
+            '<iframe vvmabc src="data:text/html,<svg></svg>"></iframe>',
+            '<iframe vvmabc src="data:text/html,<svg onload=alert(1)>"></iframe>',
+            "R",
+            "data: iframe inner markup without live call graded R",
+        ),
+        (
+            '<script vvmabc src="data:text/javascript,alert"></script>',
+            '<script vvmabc src="data:text/javascript,alert(1)"></script>',
+            "R",
+            "data: script husk (name stripped) graded R",
+        ),
+        (
+            '<iframe vvmabc src="data:text/html;base64,!!!"></iframe>',
+            '<iframe vvmabc src="data:text/html;base64,!!!"></iframe>',
+            "R",
+            "data: malformed base64 graded R",
+        ),
+    ]:
+        got = classified(200, f"<body>{body}</body>", payload)
+        conf = got["confidence"]
+        t.append((label, conf == want, f"want={want} got={conf} | {got['evidence']}"))
+
+    # --- consuming-tag extension ------------------------------------------
+    c_xmp = compose("consuming:xmp", "", sc_full, {}, {}, fn_cap=1)
+    t.append(
+        (
+            "consuming:xmp emits close+script/img/nested-trick candidates",
+            any(c["payload"].startswith("</xmp><script") for c in c_xmp)
+            and any("</xmp><img" in c["payload"] for c in c_xmp)
+            and any(
+                c["payload"].startswith("<xmp><img title=") for c in c_xmp
+            ),
+            str([c["payload"] for c in c_xmp]),
+        )
+    )
+    c_noembed = compose("consuming:noembed", "", sc_full, {}, {}, fn_cap=1)
+    t.append(
+        (
+            "consuming:noembed emits breakout candidates",
+            any(
+                c["payload"].startswith("</noembed><script") for c in c_noembed
+            ),
+            str([c["payload"] for c in c_noembed]),
+        )
+    )
+    c_template = compose("consuming:template", "", sc_full, {}, {}, fn_cap=1)
+    t.append(
+        (
+            "consuming:template emits close candidates but NOT nested trick "
+            "(template is inert DOM, not rawtext)",
+            any(
+                c["payload"].startswith("</template><script")
+                for c in c_template
+            )
+            and not any(
+                c["payload"].startswith("<template><img title=")
+                for c in c_template
+            ),
+            str([c["payload"] for c in c_template]),
+        )
+    )
+
     # --- report -----------------------------------------------------------
     bad = [r for r in t if not r[1]]
     for label, ok, det in t:

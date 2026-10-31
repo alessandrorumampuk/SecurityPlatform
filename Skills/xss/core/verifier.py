@@ -12,11 +12,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape, unescape as html_unescape
 from html.parser import HTMLParser
+import base64
+import binascii
 import re
 import secrets
 import string
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from .composer import compose
 from .constants import INERT_DOM_CONTAINERS, MARKER_TEMPLATE
@@ -39,6 +41,25 @@ _WINDOW_ONERROR_QUAL_RE = re.compile(
 )
 _SCHEME_PREFIX_STRIP_RE = re.compile(
     r"^\s*(?:javascript|data:text/html[^,]*,)\s*", re.I
+)
+# URL parsers remove ASCII TAB/LF/CR before scheme parsing, so a reflected
+# `java<TAB>script:` executes as `javascript:` — normalize the same way before
+# scheme checks (entities like `&Tab;` are unescaped to the literal char).
+_URL_WS_RE = re.compile(r"[\t\n\r]")
+_DATA_URL_RE = re.compile(r"\s*data:", re.I)
+# `data:` executes only as nested content — iframe/object/frame/embed `src`
+# (or <object data=>) and <script src>. Top-level `data:` navigation is
+# blocked by every current engine, so href/action/location values are dead.
+_DATA_EMBED_TAGS = frozenset(
+    {"iframe", "object", "frame", "embed", "script"}
+)
+_DATA_JS_MEDIA = frozenset(
+    {
+        "text/javascript",
+        "application/javascript",
+        "text/ecmascript",
+        "application/ecmascript",
+    }
 )
 
 
@@ -102,9 +123,14 @@ class MarkerDomCheck(HTMLParser):
                         f"<{tag}> marker element carries event handler {k}"
                     )
                 if (
-                    k in ("href", "src", "action", "formaction")
+                    (
+                        k in ("href", "src", "action", "formaction")
+                        or (k == "data" and t_low == "object")
+                    )
                     and v
-                    and _EXEC_SCHEME_RE.match(v)
+                    and _EXEC_SCHEME_RE.match(
+                        _URL_WS_RE.sub("", html_unescape(v))
+                    )
                 ):
                     self.executable = True
                     self.url_hits.append((tag, k, v))
@@ -157,6 +183,55 @@ class MarkerDomCheck(HTMLParser):
             ):
                 self.executable = True
                 self.evidence = "marker inside <script> body"
+
+
+def _data_url_live(
+    uv: str, needles: list[str]
+) -> tuple[bool, str]:
+    """Decode a `data:` URL and verify the embedded payload is executable.
+
+    `data:text/html` runs as a nested document (iframe/object/frame src), so
+    the decoded markup is re-parsed for `on*` handlers and `<script>` bodies.
+    `data:text/javascript` runs as a classic script (`<script src>`). Each
+    inner JS fragment is self-checked: the fragment is live only when it
+    still forms a surviving call (a filter-stripped husk fails).
+    """
+    m = re.match(r"\s*data:\s*([^,]*?),(.*)\Z", uv, re.I | re.S)
+    if not m:
+        return False, ""
+    mediatype, data = m.group(1).lower(), m.group(2)
+    if ";base64" in mediatype:
+        try:
+            data = base64.b64decode(data).decode("utf-8", "replace")
+        except (ValueError, binascii.Error):
+            return False, "malformed base64 data: payload"
+    else:
+        data = unquote(data)
+    media = mediatype.split(";")[0].strip()
+    if media in _DATA_JS_MEDIA or "javascript" in media:
+        for nd in [data] + needles:
+            live, det = js_verify.payload_live_in_js(data, nd, None)
+            if live:
+                return True, "data: script body live — " + det
+        return False, ""
+    if "html" in media or not media:
+        inner = MarkerDomCheck("")
+        try:
+            inner.feed(data)
+            inner.close()
+        except Exception:
+            pass
+        fragments = [
+            (f"<{_tag}> {_attr}", html_unescape(val))
+            for _tag, _attr, val in inner.attr_hits
+        ] + [("<script> body", b) for b in inner.marker_scripts + inner.script_hits]
+        for where, js in fragments:
+            for nd in [js] + needles:
+                live, det = js_verify.payload_live_in_js(js, nd, None)
+                if live:
+                    return True, f"data: nested {where} live — {det}"
+        return False, ""
+    return False, ""
 
 
 def _core_payload(marked: str, marker: str) -> str:
@@ -320,8 +395,31 @@ def classify_response(
     if chk.url_hits:
         needles = _js_needles()
         mk = marker if style == "marker" else None
+        js_checked = False
         for _tag, _attr, val in chk.url_hits:
-            uv = html_unescape(val)
+            uv = _URL_WS_RE.sub("", html_unescape(val))
+            if _DATA_URL_RE.match(uv):
+                # `data:` executes only inside embed elements — on any other
+                # tag it resolves as a (blocked) top-level navigation.
+                if _tag.lower() not in _DATA_EMBED_TAGS:
+                    failures.append(
+                        f"data: URL on non-embed <{_tag}> {_attr} — "
+                        "top-level data: navigation is engine-blocked"
+                    )
+                    continue
+                live, det = _data_url_live(uv, needles)
+                if live:
+                    return {
+                        "payload": marked,
+                        "confidence": "V",
+                        "evidence": chk.evidence + " — " + det + csp_note,
+                    }
+                failures.append(
+                    f"data: URL on <{_tag}> but embedded content "
+                    "carries no live call"
+                )
+                continue
+            js_checked = True
             body_js = _SCHEME_PREFIX_STRIP_RE.sub("", uv)
             live = False
             det = ""
@@ -341,9 +439,10 @@ def classify_response(
                         + csp_note
                     ),
                 }
-        failures.append(
-            "executable URL attr but injected JS did not survive"
-        )
+        if js_checked:
+            failures.append(
+                "executable URL attr but injected JS did not survive"
+            )
 
     # 4. JS contexts: marker inside <script> body text
     if chk.script_hits:

@@ -117,15 +117,95 @@ KEYWORDS: list[tuple[str, str]] = [
     # Multi-decode & Unicode NFKC normalization probes
     ("double_url_lt", "%3c"),
     ("fullwidth_lt", "\uff1c"),
+    # Extended auto-fire tag/event vocabulary (HTML Standard event-handler set).
+    # Only vectors verified to fire WITHOUT user interaction qualify —
+    # `marquee onstart`, `onpagereveal`/`onpageswap`, and `onbeforetoggle`
+    # were tested and dropped: they never fire in a plain page load
+    # (see case "xss with special attributes.md"), so emitting them was a
+    # false-V source.
+    ("video_tag", "<video>"),
+    ("audio_tag", "<audio>"),
+    ("input_tag", "<input>"),
+    ("keygen_tag", "<keygen>"),
+    ("select_tag", "<select>"),
+    ("textarea_tag", "<textarea>"),
+    ("xss_tag", "<xss>"),
+    ("animate_tag", "<svg><animate"),
+    ("onpageshow", "onpageshow"),
+    ("onloadstart", "onloadstart"),
+    ("onbegin", "onbegin"),
+    ("onfocusin", "onfocusin"),
+    ("pair_video_onerror", "video onerror"),
+    ("pair_audio_onerror", "audio onerror"),
+    ("pair_video_onloadstart", "video onloadstart"),
+    ("pair_audio_onloadstart", "audio onloadstart"),
+    ("pair_body_onpageshow", "body onpageshow"),
+    ("pair_animate_onbegin", "animate onbegin"),
+    ("pair_input_onerror", "input onerror"),
+    ("pair_script_onerror", "script onerror"),
+    ("pair_keygen_onfocus", "keygen onfocus"),
+    ("pair_select_onfocus", "select onfocus"),
+    ("pair_textarea_onfocus", "textarea onfocus"),
+    ("pair_xss_onfocus", "xss onfocus"),
+    ("pair_keygen_onfocusin", "keygen onfocusin"),
+    ("pair_select_onfocusin", "select onfocusin"),
+    ("pair_textarea_onfocusin", "textarea onfocusin"),
+    ("pair_xss_onfocusin", "xss onfocusin"),
+    # `javascript:` scheme-split probes — URL parsers remove *raw* ASCII TAB/LF
+    # before scheme parsing, so `java<TAB>script:` normalizes to `javascript:`
+    # while evading a `javascript:` substring needle. Entity/char-ref spellings
+    # only decode inside HTML attribute values; raw TAB also survives inside JS
+    # string literals (raw LF terminates JS strings — attribute values only).
+    # Percent spellings (`java%09script:`) were verified dead: `%` ends scheme
+    # parsing per the URL Standard, so they are not probed/emitted.
+    ("java_tab_ent", "java&Tab;script:"),
+    ("java_nl_ent", "java&NewLine;script:"),
+    ("java_tab_ref", "java&#x09;script:"),
+    ("java_nl_ref", "java&#x0A;script:"),
+    ("java_raw_tab", "java\tscript:"),
+    ("java_raw_nl", "java\nscript:"),
+    # `data:` URL probes — text/html executes inside iframe/object/frame src,
+    # text/javascript inside <script src>. Top-level navigation to `data:` is
+    # blocked by all current engines, so `href`/`action`/DOM `location=`
+    # values are never emitted.
+    ("data_proto", "data:"),
+    ("data_html", "data:text/html"),
+    ("data_js", "data:text/javascript"),
+    ("object_tag", "<object>"),
+    # Consuming-container close probes for the remaining rawtext/inert
+    # elements (xmp/noembed/noframes are rawtext; template contents are an
+    # inert DocumentFragment — `</template>` breakout still works).
+    ("close_xmp", "</xmp"),
+    ("close_noembed", "</noembed"),
+    ("close_noframes", "</noframes"),
+    ("close_template", "</template"),
 ]
 
-# Grammar primitives (XSStrike genGen model)
-TAG_HANDLERS: list[tuple[str, str, str, tuple[str, str, str]]] = [
+# Grammar primitives (XSStrike genGen model). `tag` holds the literal open-tag
+# markup (so `"svg><animate"` emits `<svg><animate …>`); each `deps` entry is a
+# KEYWORDS probe name that must all survive for the pair to be emitted.
+TAG_HANDLERS: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("img", "onerror", "src=x", ("img_tag", "onerror", "pair_img_onerror")),
     ("svg", "onload", "", ("svg_tag", "onload", "pair_svg_onload")),
     ("details", "ontoggle", "open", ("details_tag", "ontoggle", "pair_details_ontoggle")),
     ("body", "onload", "", ("body_tag", "onload", "pair_body_onload")),
     ("iframe", "onload", "", ("iframe_tag", "onload", "pair_iframe_onload")),
+    ("video", "onerror", "src=x", ("video_tag", "onerror", "pair_video_onerror")),
+    ("audio", "onerror", "src=x", ("audio_tag", "onerror", "pair_audio_onerror")),
+    ("video", "onloadstart", "src=x", ("video_tag", "onloadstart", "pair_video_onloadstart")),
+    ("audio", "onloadstart", "src=x", ("audio_tag", "onloadstart", "pair_audio_onloadstart")),
+    ("body", "onpageshow", "", ("body_tag", "onpageshow", "pair_body_onpageshow")),
+    ("svg><animate", "onbegin", "attributeName=x", ("animate_tag", "onbegin", "pair_animate_onbegin")),
+    ("input", "onerror", "type=image src=x", ("input_tag", "onerror", "pair_input_onerror")),
+    ("script", "onerror", "src=x", ("script_tag", "onerror", "pair_script_onerror")),
+    ("keygen", "onfocus", "autofocus", ("keygen_tag", "onfocus", "pair_keygen_onfocus", "autofocus")),
+    ("select", "onfocus", "autofocus", ("select_tag", "onfocus", "pair_select_onfocus", "autofocus")),
+    ("textarea", "onfocus", "autofocus", ("textarea_tag", "onfocus", "pair_textarea_onfocus", "autofocus")),
+    ("xss", "onfocus", "autofocus tabindex=1", ("xss_tag", "onfocus", "pair_xss_onfocus", "autofocus")),
+    ("keygen", "onfocusin", "autofocus", ("keygen_tag", "onfocusin", "pair_keygen_onfocusin", "autofocus")),
+    ("select", "onfocusin", "autofocus", ("select_tag", "onfocusin", "pair_select_onfocusin", "autofocus")),
+    ("textarea", "onfocusin", "autofocus", ("textarea_tag", "onfocusin", "pair_textarea_onfocusin", "autofocus")),
+    ("xss", "onfocusin", "autofocus tabindex=1", ("xss_tag", "onfocusin", "pair_xss_onfocusin", "autofocus")),
 ]
 
 CONSUMING_TAGS: list[str] = [
@@ -135,6 +215,10 @@ CONSUMING_TAGS: list[str] = [
     "textarea",
     "iframe",
     "script",
+    "xmp",
+    "noembed",
+    "noframes",
+    "template",
 ]
 
 RAWTEXT_CONTAINERS: tuple[str, ...] = (
@@ -144,8 +228,18 @@ RAWTEXT_CONTAINERS: tuple[str, ...] = (
     "textarea",
     "xmp",
     "noembed",
+    "noframes",
     "template",
     "iframe",
+)
+
+# Containers whose contents are literal raw text — the nested-consuming trick
+# (`<{tag}><img title="…</{tag}>…">`) works only here because the `</{tag}>`
+# inside the injected attribute text still terminates the element. `<template>`
+# contents are a real (inert) DOM, not rawtext, so the trick does not apply.
+RAWTEXT_TRICK_TAGS: frozenset[str] = frozenset(
+    {"noscript", "style", "title", "textarea", "xmp", "noembed", "noframes",
+     "iframe", "script"}
 )
 
 INERT_DOM_CONTAINERS: tuple[str, ...] = (
@@ -169,6 +263,20 @@ GEN_EV: dict[str, str] = {
     "onload": "gen_handler",
     "onerror": "gen_h_error",
 }
+
+# `(probe_key, scheme prefix)` — `javascript:` spellings that normalize back to
+# `javascript:` at URL parse time. `java_raw_*` entries contain literal TAB/LF:
+# they are only valid inside *quoted* attribute values (whitespace terminates
+# unquoted ones) and `java_raw_tab` is the only spelling legal inside JS
+# string literals (LF terminates the literal).
+JAVA_SPLIT_PROTOS: tuple[tuple[str, str], ...] = (
+    ("java_tab_ent", "java&Tab;script:"),
+    ("java_nl_ent", "java&NewLine;script:"),
+    ("java_tab_ref", "java&#x09;script:"),
+    ("java_nl_ref", "java&#x0A;script:"),
+    ("java_raw_tab", "java\tscript:"),
+    ("java_raw_nl", "java\nscript:"),
+)
 
 INNER_QUOTE_CTXS: tuple[str, ...] = (
     "attr_handler",
@@ -194,6 +302,10 @@ CONTEXT_MAP: list[tuple[str, str]] = [
     ("inside textarea", "consuming:textarea"),
     ("inside iframe", "consuming:iframe"),
     ("inside script", "consuming:script"),
+    ("inside xmp", "consuming:xmp"),
+    ("inside noembed", "consuming:noembed"),
+    ("inside noframes", "consuming:noframes"),
+    ("inside template", "consuming:template"),
     ("html comment", "comment"),
     ("html body", "html"),
 ]

@@ -385,7 +385,7 @@ def inspect_reflection_point(
             if attr == "srcdoc":
                 return ["attribute srcdoc value"], q, ""
             if attr in _URL_ATTR_NAMES:
-                return ["attribute url value"], q, ""
+                return [f"attribute url value ({attr} on <{_tag}>)"], q, ""
             has_enc_q = (
                 "&#039;" in reflected_full or "&quot;" in reflected_full
             )

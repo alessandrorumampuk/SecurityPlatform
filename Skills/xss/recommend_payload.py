@@ -77,6 +77,9 @@ from core.verifier import (  # noqa: E402
 from log_utils import latest_log_path, new_log_path  # noqa: E402
 
 _DOM_SINK_EXTRACT_RE = re.compile(r"dom sink:\s*([\w:.-]+)")
+_URL_ATTR_REF_RE = re.compile(
+    r"attribute url value \(([\w:.-]+) on <([\w:.-]+)>"
+)
 
 
 def _load_keyword_masks(
@@ -222,6 +225,8 @@ def main() -> None:
             kwv = kwv_by_refl.get(0, {})
             quote_ch = analysis.get("attribution_quote") or ""
             js_brk = ""
+            url_attr = url_tag = ""
+            dom_url_sink = False
         else:
             raw_ctxs = [
                 c
@@ -239,6 +244,17 @@ def main() -> None:
                 bool(m_sink)
                 and m_sink.group(1).lower() in INERT_SCRIPT_SINKS
             )
+            m_url = next(
+                (
+                    m
+                    for c in raw_ctxs
+                    if (m := _URL_ATTR_REF_RE.search(c))
+                ),
+                None,
+            )
+            url_attr = m_url.group(1) if m_url else ""
+            url_tag = m_url.group(2) if m_url else ""
+            dom_url_sink = bool(m_sink) and ctx == "attr_url"
             scores = char_scores(results, rid)
             esc_q = escaped_quotes(results, rid)
             kw = (
@@ -288,6 +304,9 @@ def main() -> None:
             js_breakout=js_brk,
             deny=(rid == 0 and not letter_stripper),
             letter_stripper=letter_stripper,
+            url_tag=url_tag,
+            url_attr=url_attr,
+            dom_url_sink=dom_url_sink,
         )
         if max_len:
             fit = [c for c in cand if len(c["payload"]) <= max_len]

