@@ -134,6 +134,12 @@ def main() -> None:
         help="verify via rendered DOM (headless chromium)",
     )
     ap.add_argument(
+        "--loop",
+        action="store_true",
+        help="closed feedback loop — when a wave ends in [R], diff the "
+        "reflection, learn the filter transform, and re-compose",
+    )
+    ap.add_argument(
         "--top",
         type=int,
         default=3,
@@ -417,6 +423,7 @@ def main() -> None:
                     render=render,
                     dom_hint=bool(analysis.get("dom_hint")),
                     letter_stripper=letter_stripper,
+                    loop=args.loop,
                 )
                 entry["verification"] = verified
                 for v in verified:

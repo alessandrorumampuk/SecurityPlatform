@@ -483,8 +483,13 @@ def verify_payload(
     render: bool = False,
     comment_ok: bool = True,
     body_encode: str = "raw",
+    want_body: bool = False,
 ) -> dict[str, str]:
-    """Inject `payload` with a unique `vvm<6-alpha>` marker and grade `V` or `R`."""
+    """Inject `payload` with a unique `vvm<6-alpha>` marker and grade `V` or `R`.
+
+    When `want_body` is set the result also carries `body`, `marker`,
+    `anchor` and `anchor_style` — the raw material the feedback loop needs
+    to mangle-diff a `[R]` response (stripped before the report is saved)."""
     marker = "vvm" + "".join(
         secrets.choice(string.ascii_lowercase) for _ in range(6)
     )
@@ -560,7 +565,14 @@ def verify_payload(
         )
     except Exception as e:
         return {"payload": marked, "confidence": "error", "evidence": str(e)}
-    return classify_response(status, headers, body, payload, marker, marked)
+    out = classify_response(status, headers, body, payload, marker, marked)
+    if want_body:
+        anchor, anchor_style = _locate_anchor(body, marker, marked)
+        out["body"] = body
+        out["marker"] = marker
+        out["anchor"] = anchor
+        out["anchor_style"] = anchor_style
+    return out
 
 
 def candidate_tier(cand: dict[str, Any]) -> int:
@@ -604,6 +616,8 @@ def run_verification_waves(
     dom_hint: bool,
     letter_stripper: bool = False,
     body_encode: str = "raw",
+    loop: bool = False,
+    loop_iters: int = 3,
 ) -> list[dict[str, str]]:
     """Execute adaptive multi-wave verification (`fn_cap = 2 -> 4 -> 8 -> 16`)
     followed by hybrid static-to-Playwright escalation when static verification
@@ -640,6 +654,7 @@ def run_verification_waves(
                             render=False,
                             comment_ok=comment_ok,
                             body_encode=body_encode,
+                            want_body=loop,
                         ),
                         batch,
                     )
@@ -658,6 +673,7 @@ def run_verification_waves(
                     render=render,
                     comment_ok=comment_ok,
                     body_encode=body_encode,
+                    want_body=loop,
                 )
                 verified.append(v)
                 if v["confidence"] == "V":
@@ -687,6 +703,117 @@ def run_verification_waves(
         more.sort(key=lambda c: (-c["efficiency"], candidate_tier(c)))
         wave = [c for c in more if c["payload"] not in seen][:top_n]
 
+    # Closed feedback loop — when waves end in `[R]`, mangle-diff the
+    # reflected responses, fold learned transforms into a probe-mask
+    # overlay, hypothesize targeted variants, and recompose. Iterates until
+    # fixpoint (no new facts), a `[V]`, or the iteration budget.
+    if loop and not any(v["confidence"] == "V" for v in verified):
+        from .feedback import (
+            hypothesize,
+            mangle_diff,
+            overlay_from_facts,
+        )
+
+        learned: set[tuple] = set()
+        lkw, lkwv, lscores, lesc, lmax = kw, kwv, scores, esc_q, max_len
+        for _it in range(loop_iters):
+            facts = []
+            for v in verified:
+                if v.get("confidence") != "R" or not v.get("body"):
+                    continue
+                for f in mangle_diff(
+                    v["payload"],
+                    v.get("marker", ""),
+                    v["body"],
+                    v.get("anchor"),
+                    v.get("anchor_style", ""),
+                ):
+                    key = (
+                        f["type"],
+                        f.get("needle"),
+                        f.get("chars"),
+                        f.get("from"),
+                    )
+                    if key not in learned:
+                        learned.add(key)
+                        facts.append(f)
+            if not facts:
+                break
+            lkw, lkwv, lscores, lesc, lmax = overlay_from_facts(
+                facts, lkw, lkwv, lscores, lesc, lmax
+            )
+            wave2: list[dict[str, Any]] = []
+            for v in verified:
+                if v.get("confidence") != "R":
+                    continue
+                # `v["payload"]` is the *marked* string — restore it to the
+                # unmarked candidate so `seen` dedup works and a fresh marker
+                # is stamped on verify (a stale marker silently downgrades
+                # every hypothesis to `none`).
+                base = v["payload"]
+                mk = v.get("marker", "")
+                if mk:
+                    base = re.sub(
+                        r"(?:<!--" + re.escape(mk) + r"-->|/\*"
+                        + re.escape(mk) + r"\*/)$",
+                        "",
+                        base,
+                    )
+                    base = base.replace(mk, MARKER_TEMPLATE)
+                for p in hypothesize(
+                    base,
+                    "",
+                    facts,
+                    lkw,
+                    ctx,
+                ):
+                    wave2.append(
+                        {
+                            "payload": p,
+                            "efficiency": 100,
+                            "technique": "feedback-diff hypothesis",
+                            "case_ref": "",
+                        }
+                    )
+            wave2 += compose(
+                ctx,
+                quote_ch,
+                lscores,
+                lkw,
+                lkwv,
+                inert=inert,
+                fn_cap=cap,
+                escaped_q=lesc,
+                js_breakout=js_brk,
+                deny=(rid == 0),
+                letter_stripper=letter_stripper,
+            )
+            batch2 = []
+            for c in wave2:
+                if c["payload"] not in seen:
+                    if lmax and len(c["payload"]) > lmax:
+                        continue
+                    seen.add(c["payload"])
+                    batch2.append(c["payload"])
+                if len(batch2) >= top_n * 2:
+                    break
+            found = False
+            for p in batch2:
+                v = verify_payload(
+                    spec,
+                    p,
+                    render=False,
+                    comment_ok=comment_ok,
+                    body_encode=body_encode,
+                    want_body=True,
+                )
+                verified.append(v)
+                if v["confidence"] == "V":
+                    found = True
+                    break
+            if found:
+                break
+
     # Hybrid Static -> Render Escalation (C3)
     if not render and not any(v["confidence"] == "V" for v in verified):
         has_r = any(v["confidence"] == "R" for v in verified)
@@ -706,4 +833,11 @@ def run_verification_waves(
                         verified.append(rv)
                     break
 
+    # `body`/`anchor*`/`marker` keys are loop-only working data — never
+    # persisted into the recommendation report.
+    for v in verified:
+        v.pop("body", None)
+        v.pop("marker", None)
+        v.pop("anchor", None)
+        v.pop("anchor_style", None)
     return verified

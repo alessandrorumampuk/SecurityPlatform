@@ -1139,6 +1139,194 @@ def run() -> bool:
         )
     )
 
+    # --- feedback loop: mangle-diff / hypothesize / overlay ----------------
+    from core.feedback import hypothesize, mangle_diff, overlay_from_facts
+
+    f_del = mangle_diff(
+        "'*alalertert`1`*'/*" + M + "*/",
+        M,
+        "<html><body><script>var q='*alert`1`*';/*" + M + "*/</script></body></html>",
+        M,
+        "marker",
+    )
+    t.append(
+        (
+            "mangle_diff detects single-pass needle deletion (xss4-style)",
+            any(
+                f["type"] == "deletion" and f["needle"] == "alert"
+                for f in f_del
+            )
+            and not any(
+                f["type"] == "insertion" and ("<" in f.get("text", ""))
+                for f in f_del
+            ),
+            str(f_del),
+        )
+    )
+    hy = hypothesize(
+        "'*alalertert`1`*'/*" + M + "*/",
+        M,
+        [{"type": "deletion", "needle": "alert"}],
+        {"comment_close": True, "star": True, "space": True},
+        "js_string",
+    )
+    t.append(
+        (
+            "hypothesize emits the junction-break winner for recombined needles",
+            any("alalertert/**/`1`" in p for p in hy),
+            str(hy),
+        )
+    )
+    f_adj = mangle_diff(
+        "'-alert`1`-'/*" + M + "*/",
+        M,
+        "<script>var q='-`1`-';/*" + M + "*/</script>",
+        M,
+        "marker",
+    )
+    hy_adj = hypothesize(
+        "'-alert`1`-'/*" + M + "*/",
+        M,
+        f_adj,
+        {"comment_close": True, "star": True, "space": True,
+         "java_raw_tab": True, "newline": True},
+        "js_string",
+    )
+    t.append(
+        (
+            "hypothesize emits adjacency-breaks for junction-aware needles",
+            any("alert/**/`1`" in p for p in hy_adj)
+            and any("alert `1`" in p for p in hy_adj)
+            and any("alert\t`1`" in p for p in hy_adj),
+            str(hy_adj),
+        )
+    )
+    hy_no_space = hypothesize(
+        "'-alert`1`-'/*" + M + "*/",
+        M,
+        [{"type": "deletion", "needle": "alert"}],
+        {"comment_close": True, "star": True, "space": False,
+         "java_raw_tab": False, "newline": False},
+        "js_string",
+    )
+    t.append(
+        (
+            "hypothesize whitespace splices respect the kw gates",
+            any("alert/**/`1`" in p for p in hy_no_space)
+            and not any("alert `1`" in p for p in hy_no_space)
+            and not any("alert\t`1`" in p for p in hy_no_space),
+            str(hy_no_space),
+        )
+    )
+    f_enc = mangle_diff(
+        "<script>" + M + "</script>",
+        M,
+        "<body>&lt;script&gt;" + M + "&lt;/script&gt;</body>",
+        M,
+        "marker",
+    )
+    t.append(
+        (
+            "mangle_diff detects per-char html entity encoding",
+            any(
+                f["type"] == "encoding" and f.get("from") == "<"
+                for f in f_enc
+            ),
+            str(f_enc),
+        )
+    )
+    f_esc = mangle_diff(
+        "'-\"-" + M + "-'",
+        M,
+        "<body>'-\\\"-" + M + "-'</body>",
+        M,
+        "marker",
+    )
+    t.append(
+        (
+            "mangle_diff detects quote escaping",
+            any(
+                f["type"] == "escaping" and f.get("char") == '"'
+                for f in f_esc
+            ),
+            str(f_esc),
+        )
+    )
+    f_case = mangle_diff(
+        "<ScRiPt>" + M,
+        M,
+        "<body><script>" + M + "</script></body>",
+        M,
+        "marker",
+    )
+    t.append(
+        (
+            "mangle_diff detects case folding",
+            any(f["type"] == "casefold" for f in f_case),
+            str(f_case),
+        )
+    )
+    f_none = mangle_diff(
+        "'-alert`1`-'/*" + M + "*/",
+        M,
+        "<body>nothing here</body>",
+        None,
+        "",
+    )
+    t.append(
+        (
+            "mangle_diff reports not_reflected when no anchor",
+            f_none == [{"type": "not_reflected"}],
+            str(f_none),
+        )
+    )
+    lkw, lkwv, lsc, lesc, lmax = overlay_from_facts(
+        [
+            {"type": "deletion", "needle": "alert"},
+            {"type": "escaping", "char": '"'},
+            {"type": "casefold", "from": "A", "to": "a"},
+            {"type": "truncation", "kept": 40},
+        ],
+        {"alert": True, "case_script": True, "call_alert": True},
+        {"tick_alert": ("alert`1`", "`1`"), "x": ("foo", "foo")},
+        {"<": 100},
+        set(),
+        None,
+    )
+    t.append(
+        (
+            "overlay blocks learned needle, records escaping/casefold/max_len",
+            lkw.get("alert") is False
+            and lkw.get("case_script") is False
+            and lkwv.get("tick_alert") == ("alert`1`", "`1`")
+            and '"' in lesc
+            and lmax == 48,
+            str((lkw.get("alert"), lkw.get("case_script"), lesc, lmax)),
+        )
+    )
+    hy_ent = hypothesize(
+        "<a href=alert>" + M,
+        M,
+        [{"type": "deletion", "needle": "alert"}],
+        {"hex_ref": True, "char_ref": True, "amp": True},
+        "attr",
+    )
+    hy_ent_js = hypothesize(
+        "'-alert`1`-'",
+        M,
+        [{"type": "deletion", "needle": "alert"}],
+        {"hex_ref": True, "char_ref": True, "amp": True},
+        "js_string",
+    )
+    t.append(
+        (
+            "entity-masked needles only in entity-decoding contexts",
+            any("&#x" in p for p in hy_ent)
+            and not any("&#x" in p for p in hy_ent_js),
+            str(hy_ent_js),
+        )
+    )
+
     # --- report -----------------------------------------------------------
     bad = [r for r in t if not r[1]]
     for label, ok, det in t:
