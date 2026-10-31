@@ -359,6 +359,89 @@ def _bare_call_variants(
     return out
 
 
+_LENPROBE_SIZES: tuple[int, ...] = (256, 128, 64, 32, 16)
+
+
+def lenprobe(spec: RequestSpec, body_encode: str = "raw") -> None:
+    """Descending input-length probe: find the strict-length cap by
+    reflecting `MARKER + digit filler + MARKER` at 256 -> 16 chars.
+
+    Biggest-first, per the economics of strict-length filters: a fully
+    reflected span at size N means the cap is >= N; a truncated span
+    *measures* the cap directly (surviving prefix = cut point); an absent
+    span is a request-level rejection -> try the next smaller size.
+    Digits are used as filler because letter-stripping filters leave them
+    alone.
+    """
+    print("Length probe: descending 256 -> 16")
+    results: list[dict[str, Any]] = []
+    cap: int | None = None
+    cap_floor: int | None = None
+    for size in _LENPROBE_SIZES:
+        fill = size - len(MARKER_START) - len(MARKER_END)
+        if fill <= 0:
+            continue
+        probe = MARKER_START + "1" * fill + MARKER_END
+        body, status = send_spec(spec, probe, body_encode=body_encode)
+        if _MARKER_SPAN_RE.search(body):
+            results.append(
+                {"size": size, "outcome": "full", "status": status}
+            )
+            cap_floor = size
+            print(f"  [LEN] size={size:<4} full reflection")
+            break
+        p = body.find(MARKER_START)
+        if p >= 0:
+            tail = p + len(MARKER_START)
+            kept = 0
+            while body[tail + kept : tail + kept + 1] == "1":
+                kept += 1
+            measured = len(MARKER_START) + kept
+            cap = measured if cap is None else min(cap, measured)
+            results.append(
+                {
+                    "size": size,
+                    "outcome": "truncated",
+                    "kept": measured,
+                    "status": status,
+                }
+            )
+            print(f"  [LEN] size={size:<4} truncated -> cap ~= {measured}")
+            continue
+        results.append(
+            {"size": size, "outcome": "absent", "status": status}
+        )
+        print(f"  [LEN] size={size:<4} no reflection (HTTP {status})")
+
+    max_len = cap if cap is not None else cap_floor
+    if cap is not None:
+        verdict = f"length cap ~= {cap} chars"
+    elif cap_floor is not None:
+        verdict = f"no cap seen up to {cap_floor} chars"
+    else:
+        verdict = "no reflection at any size — block is not length-driven"
+    print(f"  [LEN] verdict: {verdict}")
+
+    out_file = new_log_path("xss_lenprobe", "json")
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "generated_by": "send_payloads.py --lenprobe",
+                "generated_at": datetime.now().isoformat(),
+                "url": spec.url,
+                "method": spec.method,
+                "data_template": spec.data,
+                "results": results,
+                "max_len": max_len,
+                "verdict": verdict,
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+    print(f"Saved: {out_file}\n")
+
+
 def isolate_probe(spec: RequestSpec, body_encode: str = "raw") -> None:
     """Escalation probe: send each character alone (`testing1<c>testing2`)."""
     print("Isolation mode: one request per character")
@@ -429,6 +512,13 @@ def main() -> None:
         action="store_true",
         help="escalation probe: send each character alone testing1<c>testing2 "
         "(saved as *-xss_isolation.json)",
+    )
+    parser.add_argument(
+        "--lenprobe",
+        action="store_true",
+        help="descending input-length probe 256->128->64->32->16 to measure "
+        "strict-length filters (saved as *-xss_lenprobe.json; merged into "
+        "reflection analysis as max_len)",
     )
     parser.add_argument(
         "--render",
@@ -526,6 +616,10 @@ def main() -> None:
 
     if args.isolate:
         isolate_probe(spec, body_encode=body_encode)
+        return
+
+    if args.lenprobe:
+        lenprobe(spec, body_encode=body_encode)
         return
 
     kw_items = keyword_items() if args.probe2 else []

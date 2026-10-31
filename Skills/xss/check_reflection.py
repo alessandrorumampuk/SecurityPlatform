@@ -126,6 +126,19 @@ def _load_attribution(
     return verdicts, adata, max_len
 
 
+def _lenprobe_max_len() -> int | None:
+    """Adopt the newest `send_payloads.py --lenprobe` measurement when the
+    probe run itself produced no truncation reading."""
+    lp = latest_log_path("xss_lenprobe", "json")
+    if not lp:
+        return None
+    try:
+        with open(lp, encoding="utf-8") as fh:
+            return json.load(fh).get("max_len")
+    except Exception:
+        return None
+
+
 def _print_summary_and_analysis(results: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     print("=" * 80)
     print("SUMMARY")
@@ -301,6 +314,8 @@ def main() -> None:
         verdicts, adata, max_len = _load_attribution(
             html_file, response_body, indexed, seps, items
         )
+        if max_len is None:
+            max_len = _lenprobe_max_len()
         if not verdicts:
             if adata.get("numeric_reflects"):
                 nbody = adata.get("baseline_body") or ""
@@ -501,6 +516,9 @@ def main() -> None:
         return
 
     passed, failed = _print_summary_and_analysis(results)
+
+    if max_len is None:
+        max_len = _lenprobe_max_len()
 
     out_file = new_log_path(out_name, "json")
     with open(out_file, "w", encoding="utf-8") as f:
