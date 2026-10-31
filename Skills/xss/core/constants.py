@@ -175,10 +175,40 @@ KEYWORDS: list[tuple[str, str]] = [
     # Consuming-container close probes for the remaining rawtext/inert
     # elements (xmp/noembed/noframes are rawtext; template contents are an
     # inert DocumentFragment — `</template>` breakout still works).
+    # Word-vocabulary tag probes (spell-check family) — placed before the
+    # unclosed `</` close_* block so their `>` cannot be swallowed by a
+    # `</\w+[^>]*>` forward-regex match on a preceding close probe.
+    ("title_tag", "<title>"),
+    ("form_tag", "<form>"),
+    ("main_tag", "<main>"),
     ("close_xmp", "</xmp"),
     ("close_noembed", "</noembed"),
     ("close_noframes", "</noframes"),
     ("close_template", "</template"),
+    # Spell-check / dictionary vocabulary — English words that double as tag
+    # and event-handler tokens survive word-validation filters where
+    # nonce-looking tokens (onerror/onfocus/svg) get rewritten or rejected.
+    # None of these handlers auto-fire; payloads are emitted only when the
+    # word probe survived and non-word alternatives failed.
+    ("oncut", "oncut"),
+    ("oncopy", "oncopy"),
+    ("onblur", "onblur"),
+    ("onshow", "onshow"),
+    ("onplay", "onplay"),
+    ("onhelp", "onhelp"),
+    ("ondrag", "ondrag"),
+    ("ondrop", "ondrop"),
+    ("onreset", "onreset"),
+    ("onsubmit", "onsubmit"),
+    ("onsearch", "onsearch"),
+    # Format-gate probes — reflect only when the input must satisfy a strict
+    # format (PHP FILTER_VALIDATE_EMAIL / FILTER_VALIDATE_URL and similar).
+    # `email_quote` is itself a valid RFC 5321 quoted-local-part address, so
+    # it survives email validators while carrying a `"` breakout char.
+    ("email_form", "a@b.co"),
+    ("email_quote", '"x"@b.co'),
+    ("url_form", "http://a.b"),
+    ("url_java", "javascript://a.b"),
 ]
 
 # Grammar primitives (XSStrike genGen model). `tag` holds the literal open-tag

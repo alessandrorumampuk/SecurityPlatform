@@ -446,7 +446,7 @@ def run() -> bool:
         t.append((label, conf == want, f"want={want} got={conf} | {got['evidence']}"))
 
     # --- B1 & B2: context, per-reflection quote, and JS structural closer -
-    ctxs, q, _brk = inspect_reflection_point(
+    ctxs, q, _brk, _h = inspect_reflection_point(
         '<input type="text" placeholder="testing1abc">', "testing1abc"
     )
     t.append(
@@ -456,7 +456,7 @@ def run() -> bool:
             f"ctxs={ctxs} q={q!r}",
         )
     )
-    ctxs2, q2, _ = inspect_reflection_point(
+    ctxs2, q2, _b2, _h2 = inspect_reflection_point(
         "<div data-search='testing1abc'></div>", "testing1abc"
     )
     t.append(
@@ -466,7 +466,7 @@ def run() -> bool:
             f"ctxs={ctxs2} q={q2!r}",
         )
     )
-    ctxs3, q3, _ = inspect_reflection_point(
+    ctxs3, q3, _b3, _h3 = inspect_reflection_point(
         "<input value=testing1abc>", "testing1abc"
     )
     t.append(

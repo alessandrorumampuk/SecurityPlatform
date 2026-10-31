@@ -139,6 +139,16 @@ class ComposeState:
     # (`location.assign`/`location=`/`window.open`) — top-level `data:`
     # navigation is engine-blocked, so `data:` variants must not emit.
     dom_url_sink: bool = False
+    # ReferenceError-fix names — identifiers referenced but never declared in
+    # the enclosing <script>. An injected `function <name>(){}` hoists to the
+    # top at parse time, so the earlier reference resolves and execution
+    # reaches the payload (Brute Logic object-hoisting cases).
+    hoist_names: tuple[str, ...] = ()
+    # Strict-format gate detected by --fmtgate: "email" requires every
+    # candidate to keep an RFC-valid `"..."@x.y` shape, "url" requires a
+    # `scheme://ref` shape — non-conforming values are dropped by the
+    # input validator before they ever reach the sink.
+    fmt_gate: str = ""
 
     # Derived state populated during initialization
     rsplit: list[str] = field(default_factory=list)

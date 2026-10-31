@@ -38,6 +38,7 @@ from core.constants import (  # noqa: E402
     DOM_URL_SINKS as _DOM_URL_SINKS,
     MARKER_END,
     MARKER_START,
+    PLACEHOLDER,
     SEPARATOR,
 )
 from core.context import (  # noqa: E402
@@ -137,6 +138,65 @@ def _lenprobe_max_len() -> int | None:
             return json.load(fh).get("max_len")
     except Exception:
         return None
+
+
+def _fmtgate_flags(target_url: str | None = None) -> dict[str, Any]:
+    """Adopt the newest `send_payloads.py --fmtgate` run: a format-gated
+    parameter rejects whole combined probe strings, so the surviving
+    standalone format shapes become kw flags — and their reflection
+    contexts become the composer's only window into the gated sink."""
+    lp = latest_log_path("xss_fmtgate", "json")
+    if not lp:
+        return {}
+    try:
+        with open(lp, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    fmt_url = data.get("url")
+    if target_url and fmt_url and PLACEHOLDER in fmt_url:
+        prefix, _, suffix = fmt_url.partition(PLACEHOLDER)
+        if not (target_url.startswith(prefix) and target_url.endswith(suffix)):
+            return {}
+    return {
+        r["name"]: {
+            "reflected": bool(r.get("reflected")),
+            "contexts": r.get("contexts"),
+            "quote": r.get("quote"),
+            "js_hints": r.get("js_hints"),
+            "char": r.get("char"),
+        }
+        for r in data.get("results", [])
+        if r.get("name") and r["name"] != "plain"
+    }
+
+
+def _wordgate_flags(target_url: str | None = None) -> dict[str, Any]:
+    """Adopt the newest `send_payloads.py --wordgate` run: word-validation
+    filters destroy the boundary-indexed combined probe (every item reads
+    INDETERMINATE), so standalone token probes become the honest per-token
+    kw flags — and their char rows become the only capability scores."""
+    lp = latest_log_path("xss_wordgate", "json")
+    if not lp:
+        return {}
+    try:
+        with open(lp, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    w_url = data.get("url")
+    if target_url and w_url and PLACEHOLDER in w_url:
+        prefix, _, suffix = w_url.partition(PLACEHOLDER)
+        if not (target_url.startswith(prefix) and target_url.endswith(suffix)):
+            return {}
+    return {
+        r["name"]: {
+            "reflected": bool(r.get("reflected")),
+            "char": r.get("char"),
+        }
+        for r in data.get("results", [])
+        if r.get("name") and r["name"] != "plain"
+    }
 
 
 def _print_summary_and_analysis(results: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -320,7 +380,9 @@ def main() -> None:
             if adata.get("numeric_reflects"):
                 nbody = adata.get("baseline_body") or ""
                 nmark = adata.get("baseline_marker") or "90197752"
-                nctx, nq, _ncloser = inspect_reflection_point(nbody, nmark)
+                nctx, nq, _ncloser, _nh = inspect_reflection_point(
+                    nbody, nmark
+                )
                 print(
                     f"         [LETTER-STRIPPER] Numeric probe ({nmark}) "
                     "reflected while alphabetic markers were stripped!"
@@ -356,6 +418,62 @@ def main() -> None:
                     )
                 print(f"\n💾 Analysis saved to: {out_file}")
                 return
+            fmt_gate = _fmtgate_flags(meta.get("url"))
+            fmt_hit = next(
+                (
+                    v
+                    for v in fmt_gate.values()
+                    if isinstance(v, dict)
+                    and v.get("reflected")
+                    and v.get("contexts")
+                ),
+                None,
+            )
+            if fmt_hit:
+                fmt_ctxs = fmt_hit["contexts"]
+                fmt_q = fmt_hit.get("quote") or "unquoted"
+                out_file = new_log_path(out_name, "json")
+                with open(out_file, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "generated_by": "check_reflection.py",
+                            "generated_at": datetime.now().isoformat(),
+                            "mode": label,
+                            "probe_mode": probe_mode,
+                            "dom_hint": dom_hint,
+                            "dom_sinks": sinks or None,
+                            "source_html": html_file,
+                            "input_sent": input_str,
+                            "total_reflections": 1,
+                            "reflections": [
+                                {
+                                    "index": 0,
+                                    "contexts": fmt_ctxs,
+                                    "quote": fmt_q,
+                                    "marker": "",
+                                    "via_fmtgate": True,
+                                }
+                            ],
+                            "total_items_tested": 0,
+                            "passed_count": 0,
+                            "failed_count": 0,
+                            "all_passed": False,
+                            "results": [],
+                            "attribution_quote": fmt_q,
+                            "max_len": max_len,
+                            "fmt_gate": fmt_gate,
+                            "word_gate": _wordgate_flags(meta.get("url")),
+                        },
+                        f,
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                print(
+                    "         Format-gated input: combined probe rejected but "
+                    f"standalone format shapes reflected -> {fmt_ctxs}"
+                )
+                print(f"💾 Analysis saved to: {out_file}")
+                return
             print(
                 "         Ambiguous: no reflection surface, filter/WAF "
                 "rejected the request, or reflection is client-side only (DOM)."
@@ -372,9 +490,10 @@ def main() -> None:
         print("         but the combined probe was denied). Bisect results:")
         bctx = ["request-level block (bisected)"]
         bcloser = ""
+        bhints: dict = {}
         bbody, bmark = adata.get("baseline_body"), adata.get("baseline_marker")
         if bbody and bmark:
-            bctx, bq, bcloser = inspect_reflection_point(bbody, bmark)
+            bctx, bq, bcloser, bhints = inspect_reflection_point(bbody, bmark)
             bctx = bctx or ["request-level block (bisected)"]
             attribution_quote = bq
             print(
@@ -407,6 +526,7 @@ def main() -> None:
                     "contexts": bctx,
                     "quote": attribution_quote,
                     "js_breakout": bcloser,
+                    "js_hints": bhints,
                 }
             )
 
@@ -418,20 +538,21 @@ def main() -> None:
 
         rquote: str | None = None
         rcloser = ""
+        rhints: dict = {}
         if sink_name is not None:
             if sink_name in _DOM_JS_SINKS:
                 inner = "javascript raw"
             elif sink_name in _DOM_URL_SINKS:
                 inner = "attribute url value"
             else:
-                ictxs, rquote, rcloser = inspect_reflection_point(
+                ictxs, rquote, rcloser, rhints = inspect_reflection_point(
                     sink_args[refl_idx - 1] or "",
                     MARKER_START + reflected + MARKER_END,
                 )
                 inner = ictxs[0]
             contexts = [f"dom sink: {sink_name} ({inner})"]
         else:
-            contexts, rquote, rcloser = inspect_reflection_point(
+            contexts, rquote, rcloser, rhints = inspect_reflection_point(
                 response_body,
                 MARKER_START + reflected + MARKER_END,
                 pos=rpos if rpos is not None and rpos >= 0 else None,
@@ -479,6 +600,7 @@ def main() -> None:
                         "contexts": contexts,
                         "quote": rquote,
                         "js_breakout": rcloser,
+                        "js_hints": rhints,
                     }
                 )
                 continue
@@ -509,6 +631,7 @@ def main() -> None:
                     "contexts": contexts,
                     "quote": rquote,
                     "js_breakout": rcloser,
+                    "js_hints": rhints,
                 }
             )
 
@@ -531,6 +654,8 @@ def main() -> None:
                 "dom_hint": dom_hint,
                 "dom_sinks": sinks or None,
                 "source_html": html_file,
+                "url": meta.get("url"),
+                "word_gate": _wordgate_flags(meta.get("url")),
                 "input_sent": input_str,
                 "total_reflections": len(reflected_matches),
                 "reflections": refl_positions,
@@ -541,6 +666,7 @@ def main() -> None:
                 "results": results,
                 "attribution_quote": attribution_quote,
                 "max_len": max_len,
+                "fmt_gate": _fmtgate_flags(meta.get("url")),
             },
             f,
             indent=2,

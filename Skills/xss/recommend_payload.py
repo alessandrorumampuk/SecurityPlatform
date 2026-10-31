@@ -84,13 +84,23 @@ _URL_ATTR_REF_RE = re.compile(
 
 def _load_keyword_masks(
     kw_file: str | None,
+    target_url: str | None = None,
 ) -> tuple[dict[int, dict[str, bool]], dict[int, dict[str, tuple[str, str]]]]:
     kw_by_refl: dict[int, dict[str, bool]] = {}
     kwv_by_refl: dict[int, dict[str, tuple[str, str]]] = {}
     if kw_file and os.path.exists(kw_file):
         with open(kw_file, encoding="utf-8") as fh:
             kwdata = json.load(fh)
-        for r in kwdata.get("results", []):
+        kw_url = kwdata.get("url")
+        if target_url and kw_url and PLACEHOLDER in target_url:
+            prefix, _, suffix = target_url.partition(PLACEHOLDER)
+            if not (kw_url.startswith(prefix) and kw_url.endswith(suffix)):
+                print(
+                    "Keyword mask:     skipped — belongs to a different "
+                    f"target ({kw_url})\n"
+                )
+                kw_file = None
+        for r in kwdata.get("results", []) if kw_file else []:
             rid = r["reflection_index"]
             name = r["character_name"]
             kw_by_refl.setdefault(rid, {})[name] = r["passed"]
@@ -98,7 +108,8 @@ def _load_keyword_masks(
                 r.get("expected", ""),
                 r.get("got_back", ""),
             )
-        print(f"Keyword mask:     {kw_file}\n")
+        if kw_file:
+            print(f"Keyword mask:     {kw_file}\n")
     else:
         print(
             "Keyword mask:     none found (run send_payloads.py --probe2 + "
@@ -205,11 +216,11 @@ def main() -> None:
     source_html = analysis.get("source_html", "")
     letter_stripper = bool(analysis.get("letter_stripper"))
     refl_ids = sorted({r["reflection_index"] for r in results})
-    if not refl_ids and letter_stripper:
+    if not refl_ids and (letter_stripper or analysis.get("fmt_gate")):
         refl_ids = [0]
 
     kw_file = args.keywords or latest_log_path("xss_keyword_analysis", "json")
-    kw_by_refl, kwv_by_refl = _load_keyword_masks(kw_file)
+    kw_by_refl, kwv_by_refl = _load_keyword_masks(kw_file, args.url)
 
     report: dict[str, Any] = {
         "generated_by": "recommend_payload.py",
@@ -231,6 +242,7 @@ def main() -> None:
             kwv = kwv_by_refl.get(0, {})
             quote_ch = analysis.get("attribution_quote") or ""
             js_brk = ""
+            hoist_names: tuple[str, ...] = ()
             url_attr = url_tag = ""
             dom_url_sink = False
         else:
@@ -241,7 +253,7 @@ def main() -> None:
                 for c in r["contexts"]
             ]
             ctxs = [k for c in raw_ctxs for k in normalize_contexts([c])]
-            ctx = ctxs[0]
+            ctx = ctxs[0] if ctxs else "html"
             m_sink = next(
                 (m for c in raw_ctxs if (m := _DOM_SINK_EXTRACT_RE.search(c))),
                 None,
@@ -290,6 +302,14 @@ def main() -> None:
                 ),
                 "",
             )
+            hoist_names = next(
+                (
+                    tuple((r.get("js_hints") or {}).get("hoist", ()))
+                    for r in r_rows
+                    if (r.get("js_hints") or {}).get("hoist")
+                ),
+                (),
+            )
             quote_ch = (
                 per_q
                 if per_q is not None
@@ -299,6 +319,121 @@ def main() -> None:
                 quote_ch = analysis["attribution_quote"]
 
         max_len = analysis.get("max_len")
+        # Strict-format flags from --fmtgate: standalone format-shaped
+        # values are the only things a FILTER_VALIDATE_* gate lets through —
+        # fold them into kw, and when the gated sink hid its context from the
+        # combined probe, adopt the format item's reflection context instead.
+        fmt_gate = analysis.get("fmt_gate") or {}
+        fmt_ctxs: list[str] = []
+        fmt_quote: str | None = None
+        for _fn, fv in fmt_gate.items():
+            if (
+                isinstance(fv, dict)
+                and fv.get("reflected")
+                and fv.get("contexts")
+            ):
+                fmt_ctxs = fv["contexts"]
+                fmt_quote = fv.get("quote")
+                if not hoist_names:
+                    hoist_names = tuple(
+                        (fv.get("js_hints") or {}).get("hoist", ())
+                    )
+                break
+        kw_true = [
+            k
+            for k, v in fmt_gate.items()
+            if not k.startswith("ec_")
+            and (v.get("reflected") if isinstance(v, dict) else v)
+        ]
+        if kw_true:
+            kw = dict(kw)
+            kw.update({k: True for k in kw_true})
+        # Format-gated char probes (`ec_*`/`uc_*` rows) are the only
+        # capability measurements that exist when the combined probe was
+        # rejected — fold their observed survival into scores/space the
+        # way normal probe rows would have.
+        if not results and any(
+            k.startswith(("ec_", "uc_")) for k in fmt_gate
+        ):
+            scores = dict(scores)
+            for _en, ev in fmt_gate.items():
+                if (
+                    _en.startswith(("ec_", "uc_"))
+                    and isinstance(ev, dict)
+                    and ev.get("char")
+                ):
+                    if ev["char"] == " ":
+                        kw["space"] = bool(ev.get("reflected"))
+                    elif ev["char"] == "%":
+                        kw["percent"] = bool(ev.get("reflected"))
+                    elif ev.get("reflected"):
+                        scores[ev["char"]] = 100
+                    else:
+                        scores[ev["char"]] = 0
+            # `"` cannot be measured inside a quoted local part (an inner
+            # `""` pair invalidates the address) — but a reflected
+            # `email_quote` value IS the observation that `"` survives:
+            # it is literally part of `"x"@b.co`.
+            if (
+                isinstance(fmt_gate.get("email_quote"), dict)
+                and fmt_gate["email_quote"].get("reflected")
+            ):
+                scores['"'] = 100
+        if ctx == "html" and fmt_ctxs:
+            ctx = normalize_contexts(fmt_ctxs)[0]
+            if fmt_quote:
+                quote_ch = fmt_quote
+        # Word-validation gate (`--wordgate`): standalone token probes are
+        # the honest measurement when the boundary-indexed probe lost its
+        # separators — every combined item reads INDETERMINATE (kw all-
+        # False), so the standalone mask *replaces* it rather than merging.
+        # `wc_*` char rows likewise supply scores when no real probe row
+        # survived. A partially-measured mask keeps its True measurements.
+        word_gate = analysis.get("word_gate") or {}
+        if word_gate:
+            scores = dict(scores)
+            wkw = {
+                wn: bool(wv.get("reflected"))
+                for wn, wv in word_gate.items()
+                if isinstance(wv, dict) and not wn.startswith("wc_")
+            }
+            kw = wkw if not any(kw.values()) else {**kw, **wkw}
+            # Char-level structural flags the composer consults directly —
+            # `=`/`(`/`` ` ``/`%`/space are not alphabetic tokens, so their
+            # standalone survival IS the measurement.
+            _wc_flags = {
+                " ": "space", "=": "eq", "`": "backtick", "%": "percent",
+            }
+            _paren_parts: dict[str, bool] = {}
+            for wn, wv in word_gate.items():
+                if not isinstance(wv, dict) or not wn.startswith("wc_"):
+                    continue
+                ch = wv.get("char")
+                if not ch:
+                    continue
+                if ch in _wc_flags:
+                    kw[_wc_flags[ch]] = bool(wv.get("reflected"))
+                elif ch in "()":
+                    _paren_parts[ch] = bool(wv.get("reflected"))
+                elif scores.get(ch, 0) == 0:
+                    scores[ch] = 100 if wv.get("reflected") else 0
+            if _paren_parts:
+                kw["parentheses"] = all(_paren_parts.values())
+        # Strict-format gate: when the combined probe never reached the
+        # sink, the input validator drops ANY value that fails its grammar —
+        # tell the composer which format shape candidates must keep.
+        fmt_gate_kind = ""
+        if not results and kw_true:
+            if (
+                isinstance(fmt_gate.get("email_form"), dict)
+                and fmt_gate["email_form"].get("reflected")
+            ):
+                fmt_gate_kind = "email"
+            elif (
+                isinstance(fmt_gate.get("url_form"), dict)
+                and fmt_gate["url_form"].get("reflected")
+            ):
+                fmt_gate_kind = "url"
         cand = compose(
             ctx,
             quote_ch,
@@ -313,6 +448,8 @@ def main() -> None:
             url_tag=url_tag,
             url_attr=url_attr,
             dom_url_sink=dom_url_sink,
+            hoist_names=hoist_names,
+            fmt_gate=fmt_gate_kind,
         )
         if max_len:
             fit = [c for c in cand if len(c["payload"]) <= max_len]
@@ -424,6 +561,8 @@ def main() -> None:
                     dom_hint=bool(analysis.get("dom_hint")),
                     letter_stripper=letter_stripper,
                     loop=args.loop,
+                    hoist_names=hoist_names,
+                    fmt_gate=fmt_gate_kind,
                 )
                 entry["verification"] = verified
                 for v in verified:

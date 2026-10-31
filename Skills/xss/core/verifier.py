@@ -285,9 +285,37 @@ def classify_response(
         and _CSP_DIRECTIVE_RE.search(csp)
         and "unsafe-inline" not in csp
     ):
-        csp_note = (
-            " | CSP: script-src lacks 'unsafe-inline' — inline payload likely blocked"
+        if "'nonce-" in csp or re.search(r"nonce-[A-Za-z0-9+/=_-]+", csp):
+            csp_note = (
+                " | CSP: nonce-based script-src — inline payload needs a "
+                "stolen nonce attribute"
+            )
+        elif "'strict-dynamic'" in csp:
+            csp_note = (
+                " | CSP: strict-dynamic — injected scripts need a trusted "
+                "ancestor; host-src allowlist is ignored"
+            )
+        else:
+            csp_note = (
+                " | CSP: script-src lacks 'unsafe-inline' — inline payload likely blocked"
+            )
+
+    # Nonce-gated inline execution: under `script-src 'nonce-X'` (and
+    # 'strict-dynamic'/'default-src' equivalents) an injected <script>, an
+    # on* handler, a javascript: URL, or an inheriting data: embed can only
+    # run when it carries one of the CSP's own nonce values. Marker inside an
+    # *existing* authorized page script is unaffected — that script runs.
+    csp_nonce_block = False
+    allowed_nonces = set(
+        re.findall(r"'nonce-([A-Za-z0-9+/=_-]+)'", csp)
+    )
+    if allowed_nonces and "unsafe-inline" not in csp:
+        pfx_nonces = set(
+            re.findall(
+                r'nonce\s*=\s*["\']?([A-Za-z0-9+/=_-]+)', marked
+            )
         )
+        csp_nonce_block = not (pfx_nonces & allowed_nonces)
 
     needle, style = _locate_anchor(body, marker, marked)
     if needle is None:
@@ -330,7 +358,12 @@ def classify_response(
         )
 
     # 1. Marker carried by a <script> element itself — check its own body.
-    if chk.marker_scripts:
+    if chk.marker_scripts and csp_nonce_block:
+        failures.append(
+            "injected <script> blocked by nonce-based CSP "
+            "(no matching nonce attribute)"
+        )
+    elif chk.marker_scripts:
         inner = re.sub(
             r"(?is)^\s*<script[^>]*>|</script\s*>\s*$", "", core
         ).strip()
@@ -368,7 +401,12 @@ def classify_response(
         )
 
     # 2. Inline event-handler attributes (`on*=...`)
-    if chk.attr_hits:
+    if chk.attr_hits and csp_nonce_block:
+        failures.append(
+            "injected on* handler blocked by nonce-based CSP "
+            "(inline handlers need 'unsafe-inline' or matching nonce)"
+        )
+    elif chk.attr_hits:
         needles = _js_needles()
         mk = marker if style == "marker" else None
         for _tag, _attr, val in chk.attr_hits:
@@ -392,7 +430,12 @@ def classify_response(
         )
 
     # 3. `javascript:` / `data:` URL attributes
-    if chk.url_hits:
+    if chk.url_hits and csp_nonce_block:
+        failures.append(
+            "injected URL sink blocked by nonce-based CSP "
+            "(javascript: URLs and inherited-CSP data: embeds)"
+        )
+    elif chk.url_hits:
         needles = _js_needles()
         mk = marker if style == "marker" else None
         js_checked = False
@@ -618,6 +661,8 @@ def run_verification_waves(
     body_encode: str = "raw",
     loop: bool = False,
     loop_iters: int = 3,
+    hoist_names: tuple[str, ...] | list[str] = (),
+    fmt_gate: str = "",
 ) -> list[dict[str, str]]:
     """Execute adaptive multi-wave verification (`fn_cap = 2 -> 4 -> 8 -> 16`)
     followed by hybrid static-to-Playwright escalation when static verification
@@ -695,6 +740,8 @@ def run_verification_waves(
             js_breakout=js_brk,
             deny=(rid == 0),
             letter_stripper=letter_stripper,
+            hoist_names=hoist_names,
+            fmt_gate=fmt_gate,
         )
         if max_len:
             more_fit = [c for c in more if len(c["payload"]) <= max_len]
@@ -716,6 +763,18 @@ def run_verification_waves(
 
         learned: set[tuple] = set()
         lkw, lkwv, lscores, lesc, lmax = kw, kwv, scores, esc_q, max_len
+        # CSP nonce reuse — a nonce-based script-src lets an injected
+        # <script nonce="X"> run iff it carries a nonce the page already
+        # uses. Steal it from any reflected response body.
+        csp_nonce = ""
+        for v in verified:
+            m_nonce = re.search(
+                r'<script[^>]*\bnonce\s*=\s*["\']?([A-Za-z0-9+/=_-]{4,})',
+                v.get("body") or "",
+            )
+            if m_nonce:
+                csp_nonce = m_nonce.group(1)
+                break
         for _it in range(loop_iters):
             facts = []
             for v in verified:
@@ -737,7 +796,10 @@ def run_verification_waves(
                     if key not in learned:
                         learned.add(key)
                         facts.append(f)
-            if not facts:
+            # No new transform facts normally means fixpoint — but a stolen
+            # CSP nonce is response-informed, not diff-informed: an intact
+            # reflection still carries the nonce an injected <script> needs.
+            if not facts and not csp_nonce:
                 break
             lkw, lkwv, lscores, lesc, lmax = overlay_from_facts(
                 facts, lkw, lkwv, lscores, lesc, lmax
@@ -766,6 +828,7 @@ def run_verification_waves(
                     facts,
                     lkw,
                     ctx,
+                    nonce=csp_nonce,
                 ):
                     wave2.append(
                         {
@@ -787,6 +850,8 @@ def run_verification_waves(
                 js_breakout=js_brk,
                 deny=(rid == 0),
                 letter_stripper=letter_stripper,
+                hoist_names=hoist_names,
+                fmt_gate=fmt_gate,
             )
             batch2 = []
             for c in wave2:

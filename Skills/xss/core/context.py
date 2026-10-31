@@ -292,6 +292,79 @@ def compute_js_breakout(prefix: str) -> tuple[str, str, str]:
     return "javascript raw", "", closer_tail
 
 
+_JS_STRING_BLANK_RE = re.compile(
+    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`"
+)
+_JS_DECL_RE = re.compile(
+    r"\b(?:var|let|const|function|class|import)\s+([A-Za-z_$][\w$]*)"
+)
+_JS_FUNC_PARAMS_RE = re.compile(
+    r"\bfunction\s*[A-Za-z_$][\w$]*\s*\(([^)]*)\)"
+)
+_JS_IDENT_USE_RE = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*(?=[.(\[])")
+
+# Identifiers that are always safe to reference without a declaration —
+# language keywords (also captured by `(`-adjacent positions) and the
+# DOM/global builtins a page script can rely on.
+_JS_KNOWN_IDENTS = frozenset(
+    "if else for while do switch catch return typeof instanceof new delete "
+    "void in of throw function var let const class extends super true false "
+    "null undefined this await async yield case default break continue try "
+    "finally import export from get set static with "
+    "alert confirm prompt print window document self top parent frames "
+    "location navigator history screen console fetch XMLHttpRequest "
+    "setTimeout setInterval setImmediate queueMicrotask requestAnimationFrame "
+    "Function eval evalScript parseInt parseFloat isNaN isFinite Number "
+    "String Boolean Object Array JSON Math Date RegExp Error TypeError "
+    "Promise Symbol Map Set WeakMap WeakSet Proxy Reflect Intl BigInt "
+    "ArrayBuffer Uint8Array Int8Array Uint16Array Int16Array Uint32Array "
+    "Int32Array Float32Array Float64Array BigInt64Array DataView "
+    "encodeURIComponent decodeURIComponent encodeURI decodeURI escape "
+    "unescape addEventListener removeEventListener dispatchEvent "
+    "getElementById getElementsByClassName getElementsByTagName "
+    "querySelector querySelectorAll createElement appendChild "
+    "localStorage sessionStorage indexedDB caches crypto performance "
+    "customElements MutationObserver IntersectionObserver ResizeObserver "
+    "requestIdleCallback btoa atob structuredClone postMessage close open "
+    "blur focus stop alertify jQuery angular React Vue define require "
+    "module exports global globalThis arguments event".split()
+)
+
+
+def detect_js_hoist_names(script_body: str) -> list[str]:
+    """Find identifiers *referenced* inside `script_body` that are never
+    *declared* — the ReferenceError-fix precondition from Brute Logic's
+    hoisting cases (`myObj.prop` with `myObj` undeclared kills the whole
+    script block before any injected statement runs).
+
+    A `function <name>(){}` declaration injected anywhere in the block is
+    hoisted to the top at parse time, so the earlier reference resolves and
+    execution reaches the injected payload.
+
+    String/template literals are blanked first — the reflection marker
+    itself lives inside a string, and probe/marker text in it must not
+    register as an identifier use.
+    """
+    code = _JS_STRING_BLANK_RE.sub(lambda m: " " * len(m.group(0)), script_body)
+    declared = set(_JS_DECL_RE.findall(code))
+    for params in _JS_FUNC_PARAMS_RE.findall(code):
+        for p in params.split(","):
+            p = p.strip().split("=")[0].strip().lstrip("...")
+            if p:
+                declared.add(p)
+    out: list[str] = []
+    for name in _JS_IDENT_USE_RE.findall(code):
+        if (
+            name not in declared
+            and name not in _JS_KNOWN_IDENTS
+            and name not in out
+        ):
+            out.append(name)
+        if len(out) >= 3:
+            break
+    return out
+
+
 def _parse_open_tag_before(prefix_from_lt: str) -> tuple[str, str, str] | None:
     """If `prefix_from_lt` (`'<tag attr1="v" attr2="...'`) is an unclosed HTML
     start tag (no unquoted `>` before the end), return
@@ -345,16 +418,19 @@ def _parse_open_tag_before(prefix_from_lt: str) -> tuple[str, str, str] | None:
 
 def inspect_reflection_point(
     content: str, reflected_full: str, pos: int | None = None
-) -> tuple[list[str], str, str]:
-    """Position-aware context, quote, and JS-closer detector for a single
-    reflection occurrence. Returns `(contexts_list, quote_char, js_closer)`."""
+) -> tuple[list[str], str, str, dict[str, list[str]]]:
+    """Position-aware context, quote, JS-closer, and semantics hints for a
+    single reflection occurrence. Returns
+    `(contexts_list, quote_char, js_closer, hints)` where `hints` may carry
+    `{"hoist": [...]}` — identifiers referenced but never declared in the
+    enclosing script (ReferenceError-fix precondition)."""
     raw_pos = content.find(reflected_full) if pos is None else pos
     if raw_pos < 0:
         raw_pos = 0
     # 1. HTML comment check on raw content before stripping comments
     c_open = content.rfind("<!--", 0, raw_pos)
     if c_open >= 0 and content.find("-->", c_open, raw_pos) < 0:
-        return ["html comment"], "", ""
+        return ["html comment"], "", "", {}
 
     body = strip_html_comments(content)
     bpos = body.find(reflected_full)
@@ -366,13 +442,25 @@ def inspect_reflection_point(
         if sm.start(1) <= bpos < sm.end(1):
             prefix = body[sm.start(1) : bpos]
             js_ctx, q, closer = compute_js_breakout(prefix)
-            return [js_ctx], q, closer
+            hints: dict[str, list[str]] = {}
+            # Hoisting only rescues plain-script contexts — inside a string
+            # the injected `function X(){}` declaration must first break out
+            # with the quote, which the compose family handles.
+            if js_ctx in (
+                "javascript string",
+                "javascript raw",
+                "javascript template literal",
+            ):
+                names = detect_js_hoist_names(sm.group(1))
+                if names:
+                    hints["hoist"] = names
+            return [js_ctx], q, closer, hints
 
     # 3. Enclosing rawtext / consuming tag check
     for ctag, rx in _RAWTEXT_RES.items():
         for tm in rx.finditer(body):
             if tm.start(1) <= bpos < tm.end(1):
-                return [f"inside {ctag} tag"], "", ""
+                return [f"inside {ctag} tag"], "", "", {}
 
     # 4. Universal HTML tag / attribute check strictly before bpos
     lt = body.rfind("<", 0, bpos)
@@ -381,27 +469,27 @@ def inspect_reflection_point(
         if tag_info is not None:
             _tag, attr, q = tag_info
             if attr.startswith("on"):
-                return ["attribute event-handler value"], q, ""
+                return ["attribute event-handler value"], q, "", {}
             if attr == "srcdoc":
-                return ["attribute srcdoc value"], q, ""
+                return ["attribute srcdoc value"], q, "", {}
             if attr in _URL_ATTR_NAMES:
-                return [f"attribute url value ({attr} on <{_tag}>)"], q, ""
+                return [f"attribute url value ({attr} on <{_tag}>)"], q, "", {}
             has_enc_q = (
                 "&#039;" in reflected_full or "&quot;" in reflected_full
             )
             has_raw_q = "'" in reflected_full or '"' in reflected_full
             if has_enc_q and not has_raw_q:
-                return ["attribute value (quotes encoded)"], q, ""
-            return ["attribute value (quotes NOT encoded)"], q, ""
+                return ["attribute value (quotes encoded)"], q, "", {}
+            return ["attribute value (quotes NOT encoded)"], q, "", {}
 
-    return ["html body (text content)"], "", ""
+    return ["html body (text content)"], "", "", {}
 
 
 def detect_reflection_context(
     content: str, reflected_full: str, pos: int | None = None
 ) -> list[str]:
     """Detect where in the HTML the input is reflected."""
-    ctxs, _q, _closer = inspect_reflection_point(
+    ctxs, _q, _closer, _hints = inspect_reflection_point(
         content, reflected_full, pos=pos
     )
     return ctxs

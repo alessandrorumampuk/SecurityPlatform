@@ -32,6 +32,7 @@ from core.boundary import (  # noqa: E402
     make_boundaries,
     random_tag_name,
 )
+from core.context import inspect_reflection_point  # noqa: E402
 from core.constants import (  # noqa: E402
     CHARACTERS,
     DEFAULT_UA as UA,
@@ -40,6 +41,7 @@ from core.constants import (  # noqa: E402
     MARKER_START,
     NUMERIC_PROBE_MARKER,
     PLACEHOLDER,
+    PROBE_CHARS,
     RENDER_HOOK_JS,
     SEPARATOR,
 )
@@ -442,6 +444,299 @@ def lenprobe(spec: RequestSpec, body_encode: str = "raw") -> None:
     print(f"Saved: {out_file}\n")
 
 
+_FMTGATE_ITEMS: list[tuple[str, str]] = [
+    # Control: a plain value — its absence while format-shaped values
+    # reflect is the signature of a strict input validator.
+    ("plain", "aa11bb22"),
+    # RFC 5321 quoted-local-part + plain address — FILTER_VALIDATE_EMAIL.
+    ("email_form", "a@b.co"),
+    ("email_quote", '"x"@b.co'),
+    # scheme://host shapes — FILTER_VALIDATE_URL. `url_java` keeps the
+    # javascript: scheme while satisfying the host requirement.
+    ("url_form", "http://a.b"),
+    ("url_java", "javascript://a.b"),
+]
+
+
+def fmtgate_probe(spec: RequestSpec, body_encode: str = "raw") -> None:
+    """Strict input-format probe: send format-shaped values *standalone* —
+    format validators reject whole combined probe strings, so unlike keyword
+    items these must each occupy the parameter alone. No markers are added;
+    a value either echoes verbatim or it does not.
+    """
+    print("Format-gate probe: standalone format-shaped values")
+    results: list[dict[str, Any]] = []
+    for name, value in _FMTGATE_ITEMS:
+        body, status = send_spec(spec, value, body_encode=body_encode)
+        reflected = value in body
+        row: dict[str, Any] = {
+            "name": name,
+            "value": value,
+            "reflected": reflected,
+            "status": status,
+        }
+        if reflected:
+            # A surviving format-shaped value is the only window into the
+            # gated sink — record where it landed so the composer still
+            # learns context/quote when the big probe was rejected.
+            ctxs, q, _closer, hints = inspect_reflection_point(body, value)
+            row["contexts"] = ctxs
+            row["quote"] = q
+            if hints:
+                row["js_hints"] = hints
+        results.append(row)
+        print(
+            f"  [FMT] {name:<12} {'reflected' if reflected else 'NOT reflected'}"
+            f" (HTTP {status})"
+        )
+
+    # Per-char grammar probe: the combined probe string never reaches a
+    # format-gated sink, so capability chars are measured *inside* a valid
+    # shape instead — `"a{ch}b"@x.y` stays RFC-valid for most specials.
+    # Each row is an honest observed-survival measurement inside the gated
+    # grammar, feeding scores the way normal probe rows would.
+    if next(r for r in results if r["name"] == "email_quote")["reflected"]:
+        print("  [FMT] email-gate char probes (inside quoted local part)")
+        for i, ch in enumerate(sorted(PROBE_CHARS) + [" "]):
+            value = f'"a{ch}b"@x.y'
+            body, status = send_spec(spec, value, body_encode=body_encode)
+            reflected = value in body
+            results.append(
+                {
+                    "name": f"ec_{i:02d}",
+                    "char": ch,
+                    "value": value,
+                    "reflected": reflected,
+                    "status": status,
+                }
+            )
+            print(
+                f"        {ch!r:<5} {'reflected' if reflected else 'NOT reflected'}"
+                f" (HTTP {status})"
+            )
+    if next(r for r in results if r["name"] == "url_form")["reflected"]:
+        print("  [FMT] url-gate char probes (inside URL path)")
+        for i, ch in enumerate(sorted(PROBE_CHARS) + [" ", "%"]):
+            value = f"http://a.b/{ch}"
+            body, status = send_spec(spec, value, body_encode=body_encode)
+            reflected = value in body
+            results.append(
+                {
+                    "name": f"uc_{i:02d}",
+                    "char": ch,
+                    "value": value,
+                    "reflected": reflected,
+                    "status": status,
+                }
+            )
+            print(
+                f"        {ch!r:<5} {'reflected' if reflected else 'NOT reflected'}"
+                f" (HTTP {status})"
+            )
+
+    plain = next(r for r in results if r["name"] == "plain")["reflected"]
+    verdict_parts: list[str] = []
+    if not plain:
+        for name in ("email_form", "email_quote", "url_form", "url_java"):
+            if next(r for r in results if r["name"] == name)["reflected"]:
+                verdict_parts.append(name)
+    verdict = (
+        "format-gated input — surviving shapes: " + ", ".join(verdict_parts)
+        if verdict_parts
+        else (
+            "no format gate detected"
+            if plain
+            else "nothing reflected — block is not format-driven"
+        )
+    )
+    print(f"  [FMT] verdict: {verdict}")
+
+    out_file = new_log_path("xss_fmtgate", "json")
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "generated_by": "send_payloads.py --fmtgate",
+                "generated_at": datetime.now().isoformat(),
+                "url": spec.url,
+                "method": spec.method,
+                "data_template": spec.data,
+                "results": results,
+                "verdict": verdict,
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+    print(f"Saved: {out_file}\n")
+
+
+_WORDGATE_TOKENS: list[tuple[str, str]] = [
+    # (kw name, probe sent standalone) — names reuse the existing
+    # keyword-probe keys so word-gate results slot straight into the same
+    # kw mask. Structural probes are composite shapes: a word filter that
+    # drops `svg`/`onerror` honestly fails them, one that only checks
+    # alpha tokens lets non-word structure through untouched.
+    # Controls — nonce-looking tokens a dictionary filter should DROP.
+    ("onerror", "onerror"), ("onfocus", "onfocus"), ("onload", "onload"),
+    ("svg_tag", "svg"), ("img_tag", "img"), ("details_tag", "details"),
+    ("iframe_tag", "iframe"), ("video_tag", "video"),
+    # Structural keyword probes — same shapes the combined probe would
+    # have carried, sent alone because the word filter eats boundaries.
+    ("script_tag", "<script>"), ("close_script", "</script>"),
+    ("gen_script", "<script>x</script>"),
+    ("gen_handler", "x onerror=x"), ("gen_jsurl", "javascript:x"),
+    ("javascript_proto", "javascript:"), ("data_proto", "data:"),
+    ("entity_lt", "&lt;"), ("comment_close", "-->"),
+    ("gen_call", "alert(1)"), ("gen_tick", "alert`1`"),
+    ("gen_break_dquote", '"onerror=x'), ("gen_break_squote", "'onerror=x"),
+    ("semicolon", "a;b"), ("comma", "a,b"), ("dot", "a.b"),
+    ("plus", "a+b"), ("minus", "a-b"), ("star", "a*b"), ("pipe", "a|b"),
+    ("amp", "a&b"), ("caret", "a^b"), ("bang", "a!b"), ("quest", "a?b"),
+    ("eq", "a=b"), ("braces", "a{b"), ("interp", "a${b"), ("newline", "a\nb"),
+    # English-word event handlers that pass word validation (Brute Logic
+    # spell-checking case) — the surviving set becomes kw flags.
+    ("oncut", "oncut"), ("oncopy", "oncopy"), ("onblur", "onblur"),
+    ("onshow", "onshow"), ("onplay", "onplay"), ("onhelp", "onhelp"),
+    ("ondrag", "ondrag"), ("ondrop", "ondrop"), ("onreset", "onreset"),
+    ("onsubmit", "onsubmit"), ("onsearch", "onsearch"),
+    ("onpaste", "onpaste"), ("onfocusin", "onfocusin"),
+    # Remaining handler vocabulary the composer gates on — unprobed keys
+    # default True and would emit families that die in the word filter.
+    ("ontoggle", "ontoggle"), ("onloadstart", "onloadstart"),
+    ("onbegin", "onbegin"), ("onpageshow", "onpageshow"),
+    ("onmouseover", "onmouseover"), ("onclick", "onclick"),
+    ("onmouseenter", "onmouseenter"), ("onmouseleave", "onmouseleave"),
+    ("oncontextmenu", "oncontextmenu"), ("ondblclick", "ondblclick"),
+    # Word-safe tag/attribute names.
+    ("title_tag", "title"), ("form_tag", "form"), ("main_tag", "main"),
+    ("header_tag", "header"), ("table_tag", "table"),
+    ("input_tag", "input"), ("select_tag", "select"),
+    ("textarea_tag", "textarea"), ("keygen_tag", "keygen"),
+    ("audio_tag", "audio"), ("animate_tag", "animate"),
+    ("object_tag", "object"), ("body_tag", "body"), ("xss_tag", "xss"),
+    ("marquee_tag", "marquee"), ("style_tag", "style"),
+    ("noscript_tag", "noscript"), ("template_tag", "template"),
+    ("xmp_tag", "xmp"), ("noembed_tag", "noembed"),
+    ("noframes_tag", "noframes"), ("a_tag", "a"), ("frame_tag", "frame"),
+    ("applet_tag", "applet"), ("link_tag", "link"), ("meta_tag", "meta"),
+    ("accesskey", "accesskey"), ("tabindex", "tabindex"),
+    ("autofocus", "autofocus"), ("src", "src"),
+    ("type", "type"), ("open", "open"),
+    ("alert", "alert"), ("confirm", "confirm"),
+    ("prompt", "prompt"), ("print", "print"),
+    # Pair composites — tag+handler shapes die with either token.
+    ("pair_img_onerror", "img src=x onerror=x"),
+    ("pair_svg_onload", "svg onload=x"),
+    ("pair_details_ontoggle", "details open ontoggle=x"),
+    ("pair_body_onload", "body onload=x"),
+    ("pair_iframe_onload", "iframe onload=x"),
+    ("pair_video_onerror", "video src=x onerror=x"),
+    ("pair_audio_onerror", "audio src=x onerror=x"),
+    ("pair_video_onloadstart", "video src=x onloadstart=x"),
+    ("pair_audio_onloadstart", "audio src=x onloadstart=x"),
+    ("pair_body_onpageshow", "body onpageshow=x"),
+    ("pair_animate_onbegin", "svg><animate attributeName=x onbegin=x"),
+    ("pair_input_onerror", "input onerror=x"),
+    ("pair_script_onerror", "script src=x onerror=x"),
+    ("pair_keygen_onfocus", "keygen autofocus onfocus=x"),
+    ("pair_select_onfocus", "select autofocus onfocus=x"),
+    ("pair_textarea_onfocus", "textarea autofocus onfocus=x"),
+    ("pair_xss_onfocus", "xss autofocus tabindex=1 onfocus=x"),
+    ("pair_keygen_onfocusin", "keygen autofocus onfocusin=x"),
+    ("pair_select_onfocusin", "select autofocus onfocusin=x"),
+    ("pair_textarea_onfocusin", "textarea autofocus onfocusin=x"),
+    ("pair_xss_onfocusin", "xss autofocus tabindex=1 onfocusin=x"),
+    # Scheme-split javascript: probes and data: sink shapes.
+    ("java_tab_ent", "java&Tab;script:x"), ("java_nl_ent", "java&NewLine;script:x"),
+    ("java_tab_ref", "java&#x9;script:x"), ("java_nl_ref", "java&#xA;script:x"),
+    ("java_raw_tab", "java\tscript:x"), ("java_raw_nl", "java\nscript:x"),
+    ("data_html", "data:text/html,<svg onload=x>"),
+    ("data_js", "data:text/javascript,x"),
+    # Closing-tag and misc families.
+    ("close_title", "</title>"), ("close_textarea", "</textarea>"),
+    ("close_noscript", "</noscript>"), ("close_style", "</style>"),
+    ("close_iframe", "</iframe>"), ("close_xmp", "</xmp>"),
+    ("close_noembed", "</noembed>"), ("close_noframes", "</noframes>"),
+    ("close_template", "</template>"),
+    ("case_script", "<ScRiPt>"), ("case_onload", "OnLoAd"),
+    ("case_proto", "JaVaScRiPt:x"),
+    ("hex_ref", "&#x41;"), ("nosemi_ref", "&#x41"), ("char_ref", "&#65;"),
+    ("double_url_lt", "%253C"), ("fullwidth_lt", "＜"),
+    ("js_break_dquote", '"+x+"'), ("js_break_squote", "'+x+'"),
+    ("proto_href", "a href=javascript:x"),
+]
+
+
+def wordgate_probe(spec: RequestSpec, body_encode: str = "raw") -> None:
+    """Dictionary/spell-check probe: send each word token *standalone* —
+    token filters rewrite or drop non-words, so boundary-indexed combined
+    probes lose their separators and every item reads INDETERMINATE. A
+    token either echoes verbatim or it does not. Capability chars are not
+    alphabetic words, so they sail through the same gate — measured here
+    too so the composer still gets scores when the combined probe died."""
+    print("Word-gate probe: standalone word tokens + capability chars")
+    results: list[dict[str, Any]] = []
+    for name, value in (
+        [("plain", "aa11bb22")]
+        + [(f"wc_{i:02d}", ch) for i, ch in enumerate(sorted(PROBE_CHARS) + [" ", "=", "`", "(", ")", "%"])]
+        + _WORDGATE_TOKENS
+    ):
+        body, status = send_spec(spec, value, body_encode=body_encode)
+        reflected = value in body
+        row: dict[str, Any] = {
+            "name": name,
+            "value": value,
+            "reflected": reflected,
+            "status": status,
+        }
+        if name.startswith("wc_"):
+            row["char"] = value
+        results.append(row)
+        print(
+            f"  [WORD] {name:<12} {'reflected' if reflected else 'NOT reflected'}"
+            f" (HTTP {status})"
+        )
+
+    nonce_dead = all(
+        not next(
+            r for r in results if r["name"] == t
+        )["reflected"]
+        for t in ("onerror", "onfocus", "svg_tag")
+    )
+    word_alive = any(
+        next(r for r in results if r["name"] == t)["reflected"]
+        for t in (
+            "oncut", "oncopy", "onblur", "onshow", "onplay", "onhelp",
+            "ondrag", "ondrop", "onreset", "onsubmit", "onsearch",
+            "onpaste",
+        )
+    )
+    verdict = (
+        "word-validation gate likely — nonce tokens dropped, word tokens pass"
+        if nonce_dead and word_alive
+        else "no word-validation gate detected"
+    )
+    print(f"  [WORD] verdict: {verdict}")
+
+    out_file = new_log_path("xss_wordgate", "json")
+    with open(out_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "generated_by": "send_payloads.py --wordgate",
+                "generated_at": datetime.now().isoformat(),
+                "url": spec.url,
+                "method": spec.method,
+                "data_template": spec.data,
+                "results": results,
+                "verdict": verdict,
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+    print(f"Saved: {out_file}\n")
+
+
 def isolate_probe(spec: RequestSpec, body_encode: str = "raw") -> None:
     """Escalation probe: send each character alone (`testing1<c>testing2`)."""
     print("Isolation mode: one request per character")
@@ -519,6 +814,20 @@ def main() -> None:
         help="descending input-length probe 256->128->64->32->16 to measure "
         "strict-length filters (saved as *-xss_lenprobe.json; merged into "
         "reflection analysis as max_len)",
+    )
+    parser.add_argument(
+        "--fmtgate",
+        action="store_true",
+        help="strict input-format probe: standalone email/URL-shaped values "
+        "to detect FILTER_VALIDATE_* gates (saved as *-xss_fmtgate.json; "
+        "merged into reflection analysis as kw flags)",
+    )
+    parser.add_argument(
+        "--wordgate",
+        action="store_true",
+        help="dictionary/spell-check probe: standalone word tokens to detect "
+        "word-validation filters (saved as *-xss_wordgate.json; merged "
+        "into reflection analysis as kw flags)",
     )
     parser.add_argument(
         "--render",
@@ -620,6 +929,14 @@ def main() -> None:
 
     if args.lenprobe:
         lenprobe(spec, body_encode=body_encode)
+        return
+
+    if args.fmtgate:
+        fmtgate_probe(spec, body_encode=body_encode)
+        return
+
+    if args.wordgate:
+        wordgate_probe(spec, body_encode=body_encode)
         return
 
     kw_items = keyword_items() if args.probe2 else []
