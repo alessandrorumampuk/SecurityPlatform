@@ -243,6 +243,10 @@ def main() -> None:
             quote_ch = analysis.get("attribution_quote") or ""
             js_brk = ""
             hoist_names: tuple[str, ...] = ()
+            attr_tag = ""
+            hidden_input = ""
+            meta_refresh = False
+            in_head = False
             url_attr = url_tag = ""
             dom_url_sink = False
         else:
@@ -309,6 +313,42 @@ def main() -> None:
                     if (r.get("js_hints") or {}).get("hoist")
                 ),
                 (),
+            )
+            attr_tag = next(
+                (
+                    (r.get("js_hints") or {})["attr_tag"][0]
+                    for r in r_rows
+                    if (r.get("js_hints") or {}).get("attr_tag")
+                ),
+                "",
+            )
+            hidden_input = next(
+                (
+                    (r.get("js_hints") or {})["hidden_input"][0]
+                    for r in r_rows
+                    if (r.get("js_hints") or {}).get("hidden_input")
+                ),
+                "",
+            )
+            meta_refresh = bool(
+                next(
+                    (
+                        (r.get("js_hints") or {}).get("meta_refresh")
+                        for r in r_rows
+                        if (r.get("js_hints") or {}).get("meta_refresh")
+                    ),
+                    None,
+                )
+            )
+            in_head = bool(
+                next(
+                    (
+                        (r.get("js_hints") or {}).get("in_head")
+                        for r in r_rows
+                        if (r.get("js_hints") or {}).get("in_head")
+                    ),
+                    None,
+                )
             )
             quote_ch = (
                 per_q
@@ -434,6 +474,10 @@ def main() -> None:
                 and fmt_gate["url_form"].get("reflected")
             ):
                 fmt_gate_kind = "url"
+        csp_hdr = analysis.get("csp") or ""
+        csp_nonce = analysis.get("csp_nonce") or ""
+        csp_rel_script = bool(analysis.get("csp_rel_script"))
+        frameworks = tuple(analysis.get("frameworks") or ())
         cand = compose(
             ctx,
             quote_ch,
@@ -450,6 +494,15 @@ def main() -> None:
             dom_url_sink=dom_url_sink,
             hoist_names=hoist_names,
             fmt_gate=fmt_gate_kind,
+            attr_tag=attr_tag,
+            hidden_input=hidden_input,
+            meta_refresh=meta_refresh,
+            in_head=in_head,
+            max_len=max_len,
+            csp=csp_hdr,
+            csp_nonce=csp_nonce,
+            csp_rel_script=csp_rel_script,
+            frameworks=frameworks,
         )
         if max_len:
             fit = [c for c in cand if len(c["payload"]) <= max_len]
@@ -563,6 +616,14 @@ def main() -> None:
                     loop=args.loop,
                     hoist_names=hoist_names,
                     fmt_gate=fmt_gate_kind,
+                    attr_tag=attr_tag,
+                    hidden_input=hidden_input,
+                    meta_refresh=meta_refresh,
+                    in_head=in_head,
+                    csp=csp_hdr,
+                    csp_nonce=csp_nonce,
+                    csp_rel_script=csp_rel_script,
+                    frameworks=frameworks,
                 )
                 entry["verification"] = verified
                 for v in verified:

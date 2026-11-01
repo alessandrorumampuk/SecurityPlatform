@@ -124,6 +124,21 @@ regenerated on every run. If even that unknown tag is deleted, the filter
 is a generic tag-stripper and any removed string can be nested inside
 blocked content as a splitter (case `xss tag removed.md`).
 
+**Context probe (DOM-true context labels):**
+```bash
+python3 send_payloads.py --url "...q={xss_testing}" --probe2 --ctxprobe
+```
+`--ctxprobe` additionally sends an inert alphanumeric marker and saves the
+response as `*-xss_ctx.html`. Because the marker carries no syntax-bearing
+characters, the page's DOM is undistorted — `check_reflection.py` walks it
+with an HTML parser and, when the file's target matches the analyzed probe,
+overrides each reflection's context/quote/hints with parser truth
+(`ctx_source: "dom"` in the analysis JSON). This corrects lexical misses:
+non-executable `<script type>` blocks (ld+json, importmap, templates) read
+as `inside script tag` instead of `javascript *`, nested fake tags inside
+rawtext containers resolve to the container, and `html comment` reflections
+are detected even though the response log's comments were stripped.
+
 **Escalation probe (per-character isolation):**
 ```bash
 python3 send_payloads.py --url "...q={xss_testing}" --isolate

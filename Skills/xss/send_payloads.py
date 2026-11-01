@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from datetime import datetime
+import io
 import json
 import os
 import re
@@ -48,6 +51,7 @@ from core.constants import (  # noqa: E402
 from core.transport import (  # noqa: E402
     expand_spec,
     fetch_rendered,
+    get_last_response_headers,
     send_curl,
     send_curl_meta,
     send_spec,
@@ -61,6 +65,18 @@ _MARKER_SPAN_RE = re.compile(
 _SHORT_MARKER_SPAN_RE = re.compile(
     re.escape(MARKER_START) + r"(.{0,200}?)" + re.escape(MARKER_END), re.DOTALL
 )
+
+
+def _captured(fn: Any, *args: Any, **kwargs: Any) -> str:
+    """Run `fn` with its stdout captured, returning the captured text.
+
+    Lets independent probes run on worker threads while the terminal output
+    is replayed in a fixed order afterwards — identical to the sequential
+    flow (log files remain the source of truth)."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn(*args, **kwargs)
+    return buf.getvalue()
 
 
 def _bisect(
@@ -200,6 +216,13 @@ def send_probe(
         f.write(f"<!-- http_method: {spec.method} -->\n")
         if spec.data is not None:
             f.write(f"<!-- data_template: {spec.data} -->\n")
+        csp_hdr = (
+            get_last_response_headers().get("content-security-policy", "")
+            if not render
+            else ""
+        )
+        if csp_hdr:
+            f.write(f"<!-- csp: {csp_hdr} -->\n")
         f.write(f"<!-- response_length: {len(response)} -->\n")
         if render:
             sinks_b64 = base64.b64encode(
@@ -313,6 +336,41 @@ def send_probe(
         with open(apath, "w", encoding="utf-8") as f:
             json.dump(attrib, f, indent=2, ensure_ascii=False)
         print(f"Saved: {apath}\n")
+
+
+def send_ctx_probe(spec: RequestSpec) -> None:
+    """Send an inert alphanumeric context marker and persist the response.
+
+    Unlike the syntax-bearing probe payloads, this marker cannot distort the
+    DOM it reflects into — `check_reflection.py` walks the saved
+    `*-xss_ctx.html` to label each reflection point with DOM-parse truth,
+    overriding the lexical guess when the file's target matches."""
+    marker = MARKER_START + secrets.token_hex(4) + MARKER_END
+    url, data, headers = expand_spec(spec, marker)
+    print(f"Ctx marker: {marker}")
+    print(f"{spec.method}: {url}")
+    if data is not None:
+        print(f"Body:  {data}")
+    response, http_status = send_curl_meta(
+        url, method=spec.method, data=data, headers=headers
+    )
+    print(f"Response length: {len(response)} (HTTP {http_status})")
+
+    html_file = new_log_path("xss_ctx", "html")
+    with open(html_file, "w", encoding="utf-8") as f:
+        f.write("<!-- generated_by: send_payloads.py -->\n")
+        f.write(f"<!-- generated_at: {datetime.now().isoformat()} -->\n")
+        f.write("<!-- probe_mode: ctx -->\n")
+        f.write(f"<!-- ctx_marker: {marker} -->\n")
+        f.write(f"<!-- input_sent: {marker} -->\n")
+        f.write(f"<!-- spec_url: {spec.url} -->\n")
+        f.write(f"<!-- url: {url} -->\n")
+        f.write(f"<!-- http_method: {spec.method} -->\n")
+        if spec.data is not None:
+            f.write(f"<!-- data_template: {spec.data} -->\n")
+        f.write(f"<!-- response_length: {len(response)} -->\n")
+        f.write(response)
+    print(f"Saved: {html_file}\n")
 
 
 def _reflects_verbatim(
@@ -740,13 +798,20 @@ def wordgate_probe(spec: RequestSpec, body_encode: str = "raw") -> None:
 def isolate_probe(spec: RequestSpec, body_encode: str = "raw") -> None:
     """Escalation probe: send each character alone (`testing1<c>testing2`)."""
     print("Isolation mode: one request per character")
-    results: list[dict[str, Any]] = []
-    for name, char in CHARACTERS:
+
+    def _fetch(name_char: tuple[str, str]) -> tuple[str, str, str, str]:
+        name, char = name_char
         probe = MARKER_START + char + MARKER_END
         url, data, headers = expand_spec(spec, probe, body_encode=body_encode)
-        response = send_curl(
+        return name, char, probe, send_curl(
             url, method=spec.method, data=data, headers=headers
         )
+
+    with ThreadPoolExecutor(max_workers=min(6, len(CHARACTERS))) as ex:
+        fetched = list(ex.map(_fetch, CHARACTERS))
+
+    results: list[dict[str, Any]] = []
+    for name, char, probe, response in fetched:
         reflected_ok = probe in response
         m = _SHORT_MARKER_SPAN_RE.search(response)
         got = m.group(1) if m else None
@@ -828,6 +893,13 @@ def main() -> None:
         help="dictionary/spell-check probe: standalone word tokens to detect "
         "word-validation filters (saved as *-xss_wordgate.json; merged "
         "into reflection analysis as kw flags)",
+    )
+    parser.add_argument(
+        "--ctxprobe",
+        action="store_true",
+        help="also send an inert alphanumeric context marker (saved as "
+        "*-xss_ctx.html) — check_reflection.py DOM-parses it to label each "
+        "reflection point with parser truth instead of lexical guesses",
     )
     parser.add_argument(
         "--render",
@@ -967,23 +1039,66 @@ def main() -> None:
     print("=" * 80)
     print()
 
-    send_probe(
-        spec,
-        CHARACTERS,
-        "xss",
-        "Characters",
-        render=args.render,
-        body_encode=body_encode,
-    )
-    if args.probe2:
+    if args.probe2 and not args.render:
+        # Character & keyword probes (and the inert ctx marker) are
+        # independent — run concurrently, each thread's stdout captured and
+        # replayed in the original order (mirrors the verifier's
+        # workers=1-when-render rule).
+        outputs: dict[int, str] = {}
+        with ThreadPoolExecutor(
+            max_workers=3 if args.ctxprobe else 2
+        ) as ex:
+            futs = {
+                ex.submit(
+                    _captured,
+                    send_probe,
+                    spec,
+                    CHARACTERS,
+                    "xss",
+                    "Characters",
+                    False,
+                    body_encode,
+                ): 0,
+                ex.submit(
+                    _captured,
+                    send_probe,
+                    spec,
+                    kw_items,
+                    "xss_keywords",
+                    "Keywords",
+                    False,
+                    body_encode,
+                ): 1,
+            }
+            if args.ctxprobe:
+                futs[ex.submit(_captured, send_ctx_probe, spec)] = 2
+            for fut, slot in futs.items():
+                try:
+                    outputs[slot] = fut.result()
+                except Exception as e:
+                    outputs[slot] = f"[PROBE_ERROR] {e}\n"
+        for slot in sorted(outputs):
+            sys.stdout.write(outputs[slot])
+    else:
         send_probe(
             spec,
-            kw_items,
-            "xss_keywords",
-            "Keywords",
+            CHARACTERS,
+            "xss",
+            "Characters",
             render=args.render,
             body_encode=body_encode,
         )
+        if args.probe2:
+            send_probe(
+                spec,
+                kw_items,
+                "xss_keywords",
+                "Keywords",
+                render=args.render,
+                body_encode=body_encode,
+            )
+        if args.ctxprobe:
+            send_ctx_probe(spec)
 
 
 if __name__ == "__main__":

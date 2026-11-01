@@ -11,6 +11,7 @@ import json
 import re
 import secrets
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -29,23 +30,33 @@ except ImportError:
     requests = None  # type: ignore[assignment]
     HTTPAdapter = None  # type: ignore[assignment,misc]
 
-_HTTP_SESSION: Any = None
 _HTTP_STATUS_RE = re.compile(r"HTTP/\S+\s+(\d+)")
+# Per-thread transport state: `requests.Session` is not documented as
+# thread-safe, so every worker thread gets its own pooled session (keep-alive
+# still applies within the thread) and its own last-response-header view.
+_TLS = threading.local()
+
+
+def get_last_response_headers() -> dict[str, str]:
+    """Return lowercase response headers from the most recent HTTP request
+    on the calling thread."""
+    return dict(getattr(_TLS, "last_headers", {}))
 
 
 def get_http_session() -> Any:
-    """Return a shared `requests.Session` configured with connection pooling
-    for both sequential probes and multi-threaded `--verify` waves."""
-    global _HTTP_SESSION
-    if _HTTP_SESSION is None and requests is not None:
+    """Return the calling thread's `requests.Session` configured with
+    connection pooling for both sequential probes and multi-threaded
+    `--verify` waves."""
+    sess = getattr(_TLS, "session", None)
+    if sess is None and requests is not None:
         sess = requests.Session()
         sess.headers.update({"User-Agent": DEFAULT_UA})
         if HTTPAdapter is not None:
             adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
             sess.mount("http://", adapter)
             sess.mount("https://", adapter)
-        _HTTP_SESSION = sess
-    return _HTTP_SESSION
+        _TLS.session = sess
+    return sess
 
 
 def _backoff_sleep(attempt: int) -> None:
@@ -93,6 +104,13 @@ def expand_spec(
       - Headers: verbatim.
     """
     url = spec.url.replace(PLACEHOLDER, urllib.parse.quote(payload, safe=""))
+    if "location.hash" in payload and "#" not in url:
+        frag = (
+            "javascript:alert(1)"
+            if ("location=location.hash" in payload or "href=location.hash" in payload)
+            else "alert(1)"
+        )
+        url = f"{url}#{frag}"
     data = spec.data
     if data is not None and PLACEHOLDER in data:
         if body_encode == "url":
@@ -120,12 +138,18 @@ def _send_once(
     sess = get_http_session()
     if sess is not None:
         try:
+            # Stateless per request — matches the `curl` fallback semantics
+            # (each curl subprocess starts with an empty cookie jar).
+            sess.cookies.clear()
             req = requests.Request(method, url, data=data, headers=headers)
             prep = sess.prepare_request(req)
             prep.url = url  # Preserve exact percent-encoding on the wire
             resp = sess.send(
                 prep, verify=False, allow_redirects=False, timeout=timeout
             )
+            _TLS.last_headers = {
+                k.lower(): v for k, v in resp.headers.items()
+            }
             return resp.text, str(resp.status_code)
         except Exception:
             pass
@@ -214,6 +238,7 @@ def send_verify_request(
         try:
             resp = None
             for attempt in range(4):
+                sess.cookies.clear()
                 req = requests.Request(
                     method, target_url, data=data, headers=headers
                 )
@@ -283,6 +308,7 @@ def fetch_url_with_base(url: str, timeout: int = 15) -> tuple[str, str]:
     sess = get_http_session()
     if sess is not None:
         try:
+            sess.cookies.clear()
             resp = sess.get(url, verify=False, timeout=timeout)
             return resp.text, str(resp.url or url)
         except Exception:

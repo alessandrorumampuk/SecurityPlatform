@@ -149,6 +149,22 @@ class ComposeState:
     # `scheme://ref` shape — non-conforming values are dropped by the
     # input validator before they ever reach the sink.
     fmt_gate: str = ""
+    # Enclosing HTML tag metadata for `attr` / `html` contexts:
+    # - `attr_tag`: lowercase tag name enclosing the attribute reflection
+    # - `hidden_input`: "locked" if `type=hidden` precedes the reflection on
+    #   `<input>`, "overridable" if `type=hidden` follows it, else ""
+    # - `meta_refresh`: True if inside `<meta http-equiv="refresh" content="...">`
+    # - `in_head`: True if reflection sits inside `<head>...</head>`
+    attr_tag: str = ""
+    hidden_input: str = ""
+    meta_refresh: bool = False
+    in_head: bool = False
+    # Optional strict-length cap and CSP / framework metadata observed on page
+    max_len: int | None = None
+    csp: str = ""
+    csp_nonce: str = ""
+    csp_rel_script: bool = False
+    frameworks: tuple[str, ...] = ()
 
     # Derived state populated during initialization
     rsplit: list[str] = field(default_factory=list)
@@ -157,6 +173,10 @@ class ComposeState:
     tags_ok: bool = False
     slash_ok: bool = False
     space_ok: bool = False
+    # Attribute separators proven deliverable: "/" when the slash char
+    # survived, plus TAB/FF/LF when their keyword probes passed — emitted
+    # as alternates only where the space-separated form is unavailable.
+    seps: list[str] = field(default_factory=list)
     q_ok: bool = False
     script_ok: bool = False
     out: list[dict[str, Any]] = field(default_factory=list)

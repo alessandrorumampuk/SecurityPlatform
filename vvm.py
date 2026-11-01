@@ -633,8 +633,12 @@ def hunt_xss(page_url, stem, max_targets):
             _skill_run(XSS_DIR / "check_reflection.py", timeout=60)
             _skill_run(XSS_DIR / "check_reflection.py", "--keywords",
                        timeout=60)
+        # --loop = self-correction only when a wave yields no V; render
+        # escalation stays internal (top-2 only, on static failure) — never
+        # render every candidate.
         _skill_run(XSS_DIR / "recommend_payload.py", "--top", "3",
-                   "--verify", "--url", tpl, *post_args, timeout=240)
+                   "--verify", "--loop", "--url", tpl, *post_args,
+                   timeout=300)
         rec = _log_since("xss_recommendation", t0)
         if not rec:
             continue

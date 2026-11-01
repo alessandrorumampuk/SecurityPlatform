@@ -17,6 +17,7 @@ import os
 import re
 import sys
 from typing import Any
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -44,8 +45,10 @@ from core.constants import (  # noqa: E402
 from core.context import (  # noqa: E402
     _parse_open_tag_before,
     compute_js_breakout,
+    detect_contexts_dom,
     detect_reflection_context,
     inspect_reflection_point,
+    strip_log_header,
 )
 from log_utils import latest_log_path, new_log_path  # noqa: E402
 
@@ -125,6 +128,49 @@ def _load_attribution(
             "baseline_marker": MARKER_START + seps[0],
         }
     return verdicts, adata, max_len
+
+
+def _ctx_dom_contexts(
+    probe_meta: dict[str, str],
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Load the newest `send_payloads.py --ctxprobe` log and DOM-walk its
+    inert marker — but only when it targets the same request spec as the
+    analyzed probe. Returns `(occurrences_or_None, ctx_html_path)`."""
+    lp = latest_log_path("xss_ctx", "html")
+    if not lp:
+        return None, ""
+    try:
+        with open(lp, encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+    except OSError:
+        return None, ""
+    cmeta = parse_meta(content)
+    probe_url = probe_meta.get("url") or ""
+    if (
+        probe_meta.get("data_template") is not None
+        or (probe_meta.get("http_method") or "GET").upper() != "GET"
+    ):
+        # Body/header surface: the endpoint URL and body template must
+        # match verbatim (neither contains the expanded payload).
+        if (
+            cmeta.get("url") != probe_url
+            or cmeta.get("data_template") != probe_meta.get("data_template")
+        ):
+            return None, ""
+    else:
+        # GET surface: rebuild the probe's spec template by restoring the
+        # percent-encoded (or verbatim) probe string to the placeholder.
+        sent = probe_meta.get("input_sent") or ""
+        tpl = None
+        for enc in (urllib.parse.quote(sent, safe=""), sent):
+            if enc and enc in probe_url:
+                tpl = probe_url.replace(enc, PLACEHOLDER, 1)
+                break
+        if tpl is None or tpl != (cmeta.get("spec_url") or ""):
+            return None, ""
+    marker = cmeta.get("ctx_marker") or cmeta.get("input_sent") or ""
+    occs = detect_contexts_dom(strip_log_header(content), marker)
+    return (occs or None), lp
 
 
 def _lenprobe_max_len() -> int | None:
@@ -337,6 +383,12 @@ def main() -> None:
     )
 
     response_body = strip_html_comments(content)
+    dom_occs, ctx_file = _ctx_dom_contexts(meta)
+    if dom_occs:
+        print(
+            f"DOM context probe: {ctx_file} "
+            f"({len(dom_occs)} marker occurrence(s))"
+        )
     dom_hint = bool(
         _DOM_SRC_RE.search(response_body)
         and _DOM_SINK_RE.search(response_body)
@@ -539,6 +591,7 @@ def main() -> None:
         rquote: str | None = None
         rcloser = ""
         rhints: dict = {}
+        rctx_extra: dict[str, Any] = {}
         if sink_name is not None:
             if sink_name in _DOM_JS_SINKS:
                 inner = "javascript raw"
@@ -557,6 +610,18 @@ def main() -> None:
                 MARKER_START + reflected + MARKER_END,
                 pos=rpos if rpos is not None and rpos >= 0 else None,
             )
+            # DOM-parse override: the inert ctx marker reflects into the
+            # same occurrence order without distorting the page — its
+            # parser-truth labels beat lexical guesses whenever available.
+            if dom_occs and refl_idx - 1 < len(dom_occs):
+                docc = dom_occs[refl_idx - 1]
+                rctx_extra["ctx_source"] = "dom"
+                if docc["contexts"] != contexts:
+                    rctx_extra["lexical_contexts"] = contexts
+                    contexts = docc["contexts"]
+                rquote = docc["quote"] or rquote
+                rcloser = docc["js_closer"] or rcloser
+                rhints = {**rhints, **docc["hints"]}
         print(f"    Context:    {', '.join(contexts)}")
         print()
 
@@ -601,6 +666,7 @@ def main() -> None:
                         "quote": rquote,
                         "js_breakout": rcloser,
                         "js_hints": rhints,
+                        **rctx_extra,
                     }
                 )
                 continue
@@ -632,6 +698,7 @@ def main() -> None:
                     "quote": rquote,
                     "js_breakout": rcloser,
                     "js_hints": rhints,
+                    **rctx_extra,
                 }
             )
 
@@ -643,6 +710,36 @@ def main() -> None:
     if max_len is None:
         max_len = _lenprobe_max_len()
 
+    csp_hdr = meta.get("csp") or ""
+    m_nonce = re.search(
+        r'<script[^>]*\bnonce\s*=\s*["\']?([A-Za-z0-9+/=_-]{4,})',
+        content,
+        re.I,
+    )
+    csp_nonce = m_nonce.group(1) if m_nonce else ""
+    csp_rel_script = bool(
+        re.search(
+            r'<script[^>]*\bsrc\s*=\s*["\']?(?!(?:https?:)?//|data:|blob:|javascript:)[A-Za-z0-9_./-]+',
+            content,
+            re.I,
+        )
+    )
+    frameworks: list[str] = []
+    if re.search(r"\bng-app\b|angular(?:\.min)?\.js", content, re.I):
+        frameworks.append("angular")
+    if re.search(
+        r"\bv-(?:bind|on|model|if|for|html)\b|vue(?:\.min|\.global|\.runtime)?\.js",
+        content,
+        re.I,
+    ):
+        frameworks.append("vue")
+    if re.search(
+        r"\bx-(?:data|init|on|bind|html)\b|alpine(?:\.min)?\.js",
+        content,
+        re.I,
+    ):
+        frameworks.append("alpine")
+
     out_file = new_log_path(out_name, "json")
     with open(out_file, "w", encoding="utf-8") as f:
         json.dump(
@@ -653,8 +750,17 @@ def main() -> None:
                 "probe_mode": probe_mode,
                 "dom_hint": dom_hint,
                 "dom_sinks": sinks or None,
+                "ctx_probe": (
+                    {"file": ctx_file, "occurrences": len(dom_occs)}
+                    if dom_occs
+                    else None
+                ),
                 "source_html": html_file,
                 "url": meta.get("url"),
+                "csp": csp_hdr or None,
+                "csp_nonce": csp_nonce or None,
+                "csp_rel_script": csp_rel_script,
+                "frameworks": frameworks or None,
                 "word_gate": _wordgate_flags(meta.get("url")),
                 "input_sent": input_str,
                 "total_reflections": len(reflected_matches),

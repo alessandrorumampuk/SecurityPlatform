@@ -21,8 +21,11 @@ from .types import LexSpans
 
 _IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
 _JS_PROTO_STR_RE = re.compile(r"""['"`]\s*javascript:""", re.I)
+_NAV_BRIDGE_RHS_RE = re.compile(
+    r"^(?:atob\s*[(`]|(?:(?:window|self|top|globalThis)\s*\.\s*)?(?:location\s*\.\s*hash|name)\b)"
+)
 _ON_HANDLER_EXTRACT_RE = re.compile(
-    r"on\w+\s*=\s*(\"[^\"]*\"|'[^']*'|\"[^\"]*$|'[^']*$|[^\s>]+)"
+    r"(?<![A-Za-z0-9_-])on\w+\s*=\s*(\"[^\"]*\"|'[^']*'|\"[^\"]*$|'[^']*$|[^\s>]+)"
 )
 _SCHEME_EXTRACT_RE = re.compile(
     r"(?:javascript|data)\s*:\s*(.{1,4000})", re.I | re.S
@@ -357,10 +360,12 @@ def _lex(src: str, base: int, out: dict[str, list[tuple[int, int]]]) -> None:
                         last_atom = False
                         last_kw = ""
                         continue
-                    if (
-                        name in _NAV_ASSIGN_SINKS
-                        and src[k : k + 1] in "'\"`"
-                        and _JS_PROTO_STR_RE.match(src[k:])
+                    if name in _NAV_ASSIGN_SINKS and (
+                        (
+                            src[k : k + 1] in "'\"`"
+                            and _JS_PROTO_STR_RE.match(src[k:])
+                        )
+                        or _NAV_BRIDGE_RHS_RE.match(src[k:])
                     ):
                         out.setdefault("sink_assigns", []).append(
                             (base + i, base + k)
@@ -481,6 +486,102 @@ def _sink_assigns_in_range(s: int, e: int, spans: LexSpans) -> list[tuple[int, i
     ]
 
 
+def _call_end(src: str, ce: int) -> int:
+    """Index just after a call's argument list or tagged template, given the
+    call-head span end recorded by `_lex` (`(start, after-`(`|`` ` ``)`)."""
+    if src[ce - 1 : ce] == "(":
+        return _skip_balanced(src, ce, _empty_spans())
+    if src[ce - 1 : ce] == "`":
+        return _skip_template(src, ce - 1, _empty_spans())
+    return ce
+
+
+def _call_head_ok(src: str, cs: int) -> bool:
+    """True when the token before a call's identifier can legally precede it.
+    An atom-ender (`)`, `]`, string/template end, identifier char, digit)
+    directly before a call means the statement already failed to parse —
+    e.g. `alalert(1)ert`1``: `ert`` ` looks like a live tagged-template
+    call but is unreachable inside the malformed `)ert` adjacency. `)` is
+    legal only when it closes a *control* paren (`if(x)y`, `while(x)y`,
+    `for(x)y`, `switch(x)y`, `with(x)y`, `catch(e)y`) — resolved by matching
+    the `(` backward and checking the keyword before it."""
+    i = cs - 1
+    while True:
+        while i >= 0 and src[i] in " \t\r":
+            i -= 1
+        if i < 0 or src[i] == "\n":
+            return True  # start / ASI boundary
+        if i >= 1 and src[i - 1 : i + 1] == "*/":
+            j = src.rfind("/*", 0, i - 1)
+            if j < 0:
+                return False
+            i = j - 1
+            continue
+        break
+    c = src[i]
+    if c == ")":
+        depth, j = 1, i - 1
+        while j >= 0:
+            ch = src[j]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    break
+            j -= 1
+        if j < 0:
+            return False
+        m = re.search(r"[A-Za-z_$][\w$]*$", src[:j])
+        return bool(
+            m and m.group(0) in ("if", "for", "while", "switch", "with", "catch")
+        )
+    if c in "]'\"" or c.isalnum() or c in "_$`":
+        m = re.search(r"[A-Za-z_$][\w$]*$", src[: i + 1])
+        return bool(m and m.group(0) in _KW)
+    return True
+
+
+def _call_tail_ok(src: str, i: int) -> bool:
+    """True when what follows a call expression can legally continue the
+    program. A bare atom directly after a call (`f()x`, `f()1`, `f()"s"`)
+    makes the whole script a SyntaxError — the call never runs, so it must
+    not count as surviving. `)ident` is the removed-string-splitter debris
+    signature: `alalert(1)ert`1`` reflected verbatim parses as one call
+    followed by garbage."""
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c in " \t\r":
+            i += 1
+            continue
+        if c == "\n":
+            return True  # ASI — next statement is legal
+        ce = _skip_comment(src, i)
+        if ce:
+            i = ce
+            continue
+        if c in ";,)]}?:.=+-*/%&|^<>!~`([":
+            return True
+        m = _IDENT_RE.match(src, i)
+        if m:
+            # `in`, `instanceof`, `of`, `else`, `while` (do-while tail)… —
+            # keyword continuations are legal; a bare identifier is not.
+            return m.group(0) in _KW
+        return False
+    return True
+
+
+def _live_calls(
+    src: str, calls: list[tuple[int, int]]
+) -> tuple[int, int] | None:
+    """First call span bracketed by legal continuation tokens, or `None`."""
+    for cs, ce in calls:
+        if _call_head_ok(src, cs) and _call_tail_ok(src, _call_end(src, ce)):
+            return cs, ce
+    return None
+
+
 def payload_hits_call(src: str, payload: str) -> tuple[bool | None, str]:
     """Return `(True, evidence)` if ANY verbatim occurrence of `payload` in
     `src` produces a live call, `(False, reason)` if reflected but inert, or
@@ -506,8 +607,9 @@ def payload_hits_call(src: str, payload: str) -> tuple[bool | None, str]:
                 continue
             found = True
             calls, assigns, throws = _hits_in_range(s, e, spans)
-            if calls:
-                cs, ce = calls[0]
+            live = _live_calls(src, calls)
+            if live:
+                cs, ce = live
                 return True, f"call survived: {src[cs:ce]}…"
             sinks = _sink_assigns_in_range(s, e, spans)
             if sinks:
@@ -538,10 +640,11 @@ def payload_live_in_js(
     pos = src.find(marker)
     s = max(0, pos - len(needle) - 4)
     calls, assigns, throws = _hits_in_range(s, pos + len(marker), spans)
-    if calls:
+    live = _live_calls(src, calls)
+    if live:
         return (
             True,
-            f"call survived (stripped payload): {src[calls[0][0]:calls[0][1]]}…",
+            f"call survived (stripped payload): {src[live[0]:live[1]]}…",
         )
     sinks = _sink_assigns_in_range(s, pos + len(marker), spans)
     if sinks:

@@ -94,6 +94,12 @@ KEYWORDS: list[tuple[str, str]] = [
     ("semicolon", ";"),
     ("braces", "{}"),
     ("newline", "\n"),
+    # ASCII-whitespace attribute-separator probes — HTML5 also terminates
+    # unquoted attribute values on TAB/FF (and LF via `newline`), so
+    # `<img\tonerror=…>` parses while a space-shaped `img onerror` signature
+    # does not fire. Emission happens only when the `space` junction failed.
+    ("tab_sep", "\t"),
+    ("ff_sep", "\x0c"),
     ("comment_close", "*/"),
     ("interp", "${"),
     # Join-operator probes for the `{q} OP fn OP {q}` js-string family —
@@ -281,6 +287,27 @@ INERT_DOM_CONTAINERS: tuple[str, ...] = (
     "template",
     "style",
 )
+
+# HTML elements that are natively focusable via `autofocus` without requiring
+# an explicit `tabindex` attribute. Non-focusable elements (`<div>`, `<span>`,
+# `<p>`, `<img>`, ...) need `tabindex=1` or `oncontentvisibilityautostatechange`.
+FOCUSABLE_TAGS: frozenset[str] = frozenset(
+    {"input", "select", "textarea", "button", "keygen"}
+)
+
+# Tag-specific auto-fire attributes for in-attribute injection when `<` and `>`
+# are blocked (`attr` context): `(event_name, extra_attr, kw_gate)`.
+TAG_NATIVE_ATTR_HANDLERS: dict[str, tuple[str, str, str]] = {
+    "img": ("onerror", "src=x", "onerror"),
+    "video": ("onerror", "src=x", "onerror"),
+    "audio": ("onerror", "src=x", "onerror"),
+    "source": ("onerror", "src=x", "onerror"),
+    "body": ("onload", "", "onload"),
+    "iframe": ("onload", "", "onload"),
+    "svg": ("onload", "", "onload"),
+    "object": ("onload", "", "onload"),
+    "embed": ("onload", "", "onload"),
+}
 
 INERT_SCRIPT_SINKS: tuple[str, ...] = (
     "innerhtml",

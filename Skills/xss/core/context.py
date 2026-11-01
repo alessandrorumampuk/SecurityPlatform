@@ -28,6 +28,14 @@ _SCRIPT_ENCLOSING_RE = re.compile(
     r"<script\b[^>]*>(.*?)(?:</script\s*>|$)", re.IGNORECASE | re.DOTALL
 )
 _OPEN_TAG_NAME_RE = re.compile(r"^<([a-zA-Z][a-zA-Z0-9:-]*)")
+_TYPE_ATTR_RE = re.compile(
+    r"""\btype\s*=\s*(?:["']([^"']*)["']|([^\s>"'/]+))""", re.I
+)
+_HTTP_EQUIV_REFRESH_RE = re.compile(
+    r"""\bhttp-equiv\s*=\s*["']?refresh\b""", re.I
+)
+_HEAD_OPEN_RE = re.compile(r"<head\b[^>]*>", re.I)
+_HEAD_CLOSE_OR_BODY_RE = re.compile(r"</head\s*>|<body\b", re.I)
 _RAWTEXT_RES: dict[str, re.Pattern[str]] = {
     ctag: re.compile(
         rf"<{ctag}\b[^>]*>(.*?)(?:</{ctag}\s*>|$)", re.IGNORECASE | re.DOTALL
@@ -463,6 +471,13 @@ def inspect_reflection_point(
                 return [f"inside {ctag} tag"], "", "", {}
 
     # 4. Universal HTML tag / attribute check strictly before bpos
+    in_head = False
+    m_head = _HEAD_OPEN_RE.search(body, 0, bpos)
+    if m_head and not _HEAD_CLOSE_OR_BODY_RE.search(
+        body, m_head.end(), bpos
+    ):
+        in_head = True
+
     lt = body.rfind("<", 0, bpos)
     if lt >= 0:
         tag_info = _parse_open_tag_before(body[lt:bpos])
@@ -474,15 +489,52 @@ def inspect_reflection_point(
                 return ["attribute srcdoc value"], q, "", {}
             if attr in _URL_ATTR_NAMES:
                 return [f"attribute url value ({attr} on <{_tag}>)"], q, "", {}
+            attr_hints: dict[str, list[str]] = {"attr_tag": [_tag]}
+            if in_head or _tag in ("meta", "link", "base"):
+                attr_hints["in_head"] = ["1"]
+            gt = body.find(">", bpos)
+            suffix_tag = body[bpos : gt if gt >= 0 else len(body)]
+            if _tag == "input":
+                prefix_tag = body[lt:bpos]
+                m_pre = _TYPE_ATTR_RE.search(prefix_tag)
+                if m_pre:
+                    tval = (m_pre.group(1) or m_pre.group(2) or "").lower()
+                    if tval == "hidden":
+                        attr_hints["hidden_input"] = ["locked"]
+                else:
+                    m_suf = _TYPE_ATTR_RE.search(suffix_tag)
+                    if m_suf:
+                        tval = (
+                            m_suf.group(1) or m_suf.group(2) or ""
+                        ).lower()
+                        if tval == "hidden":
+                            attr_hints["hidden_input"] = ["overridable"]
+            elif _tag == "meta" and attr == "content":
+                full_tag = body[lt : gt if gt >= 0 else len(body)]
+                if _HTTP_EQUIV_REFRESH_RE.search(full_tag):
+                    attr_hints["meta_refresh"] = ["1"]
             has_enc_q = (
                 "&#039;" in reflected_full or "&quot;" in reflected_full
             )
             has_raw_q = "'" in reflected_full or '"' in reflected_full
             if has_enc_q and not has_raw_q:
-                return ["attribute value (quotes encoded)"], q, "", {}
-            return ["attribute value (quotes NOT encoded)"], q, "", {}
+                return (
+                    ["attribute value (quotes encoded)"],
+                    q,
+                    "",
+                    attr_hints,
+                )
+            return (
+                ["attribute value (quotes NOT encoded)"],
+                q,
+                "",
+                attr_hints,
+            )
 
-    return ["html body (text content)"], "", "", {}
+    body_hints: dict[str, list[str]] = (
+        {"in_head": ["1"]} if in_head else {}
+    )
+    return ["html body (text content)"], "", "", body_hints
 
 
 def detect_reflection_context(
@@ -551,3 +603,321 @@ def breakers(ctx: str, quote: str) -> list[str]:
     if ctx == "comment":
         return ["-->"]
     return [""]
+
+
+# ---------------------------------------------------------------------------
+# DOM-walk context detection (consumed from `send_payloads.py --ctxprobe`)
+# ---------------------------------------------------------------------------
+
+_LEADING_META_RE = re.compile(r"(?:\s*<!--.*?-->)+\s*", re.DOTALL)
+
+# HTML void elements — they never open a content region, so they are checked
+# for attribute markers but never pushed on the element stack.
+_VOID_TAGS: frozenset[str] = frozenset(
+    {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    }
+)
+
+# Elements whose contents are rawtext in a real browser but NOT in
+# html.parser (which gives CDATA treatment only to <script>/<style>). While
+# one of these is on the stack, nested tag events are literal text — they are
+# swallowed so a fake `<img alt="MARKER">` inside <title> still reports the
+# rawtext container, exactly like the lexical region scan does.
+_RAWTEXT_SWALLOW: frozenset[str] = frozenset(
+    {"title", "textarea", "xmp", "noembed", "noframes", "noscript", "iframe"}
+)
+
+# Enclosing elements that make marker contents non-executable (mapped to the
+# lexical "inside <tag> tag" label). <template> keeps normal parsing (its
+# contents are a real, inert DOM fragment) but still reports consuming.
+_CONSUMING_DOM: frozenset[str] = frozenset(
+    {
+        "title", "textarea", "xmp", "noembed", "noframes", "noscript",
+        "iframe", "template",
+    }
+)
+
+# <script type> values that execute. Anything else (application/ld+json,
+# application/json, importmap, speculationrules, text/template, ...) is a
+# data block — a marker inside it needs a `</script>` breakout, so it maps
+# to "inside script tag" (consuming) instead of a javascript sub-context.
+_EXEC_SCRIPT_TYPES: frozenset[str] = frozenset(
+    {
+        "", "module",
+        "text/javascript", "application/javascript",
+        "text/ecmascript", "application/ecmascript",
+        "text/jscript", "text/livescript", "text/babel",
+    }
+)
+
+_SCRIPT_CLOSE_RE = re.compile(r"</script\b", re.I)
+
+
+def strip_log_header(content: str) -> str:
+    """Strip the leading `<!-- key: value -->` metadata block that
+    send_payloads.py prepends to saved response logs, preserving the raw
+    response body — including the page's own HTML comments, which the DOM
+    detector needs for "html comment" contexts."""
+    m = _LEADING_META_RE.match(content)
+    return content[m.end() :] if m else content
+
+
+class _ReflectionDomParser(HTMLParser):
+    """Walk the DOM of a saved ctx-probe response and classify each
+    `marker` occurrence into the same label vocabulary that
+    `inspect_reflection_point` emits, so `normalize_contexts` and the
+    composer consume identical context keys."""
+
+    def __init__(self, source: str, marker: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self.src = source
+        self.marker = marker
+        self.occs: list[dict[str, Any]] = []
+        self.stack: list[dict[str, Any]] = []
+        self.rawtext: str | None = None
+        self.in_head = False
+        self._lines = [0]
+        self._lines.extend(m.end() for m in re.finditer(r"\n", source))
+
+    # -- helpers ----------------------------------------------------------
+
+    def _off(self) -> int:
+        line, col = self.getpos()
+        return (
+            self._lines[line - 1] + col if 1 <= line <= len(self._lines) else 0
+        )
+
+    def _record(
+        self,
+        ctx: str,
+        quote: str,
+        closer: str,
+        hints: dict[str, list[str]],
+        pos: int,
+    ) -> None:
+        self.occs.append(
+            {
+                "contexts": [ctx],
+                "quote": quote,
+                "js_closer": closer,
+                "hints": hints,
+                "pos": pos,
+            }
+        )
+
+    @staticmethod
+    def _attr_quote(tagtext: str, name: str) -> str:
+        m = re.search(
+            r"(?<![\w:-])" + re.escape(name) + r"""\s*=\s*("|')""",
+            tagtext,
+            re.I,
+        )
+        return m.group(1) if m else ""
+
+    def _attr_occs(
+        self,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+        tagtext: str,
+        tag_off: int,
+    ) -> None:
+        for ai, (name, val) in enumerate(attrs):
+            if not val or self.marker not in val:
+                continue
+            name = name.lower()
+            q = self._attr_quote(tagtext, name)
+            if name.startswith("on"):
+                self._record(
+                    "attribute event-handler value", q, "", {}, tag_off
+                )
+                continue
+            if name == "srcdoc":
+                self._record(
+                    "attribute srcdoc value", q, "", {}, tag_off
+                )
+                continue
+            if name in _URL_ATTR_NAMES:
+                self._record(
+                    f"attribute url value ({name} on <{tag}>)",
+                    q,
+                    "",
+                    {},
+                    tag_off,
+                )
+                continue
+            hints: dict[str, list[str]] = {"attr_tag": [tag]}
+            if self.in_head or tag in ("meta", "link", "base"):
+                hints["in_head"] = ["1"]
+            if tag == "input":
+                for j, (k2, v2) in enumerate(attrs):
+                    if (
+                        k2.lower() == "type"
+                        and (v2 or "").strip().lower() == "hidden"
+                    ):
+                        hints["hidden_input"] = [
+                            "locked" if j < ai else "overridable"
+                        ]
+                        break
+            elif (
+                tag == "meta"
+                and name == "content"
+                and _HTTP_EQUIV_REFRESH_RE.search(tagtext)
+            ):
+                hints["meta_refresh"] = ["1"]
+            self._record("attribute value", q, "", hints, tag_off)
+
+    def _record_text(self, pos: int) -> None:
+        # Nearest enclosing element decides context — mirrors the lexical
+        # order (script first, then consuming containers, then body).
+        for el in reversed(self.stack):
+            t = el["tag"]
+            if t == "script":
+                if el["script_exec"]:
+                    prefix = self.src[el["content_off"] : pos]
+                    js_ctx, q, closer = compute_js_breakout(prefix)
+                    hints: dict[str, list[str]] = {}
+                    if js_ctx in (
+                        "javascript string",
+                        "javascript raw",
+                        "javascript template literal",
+                    ):
+                        m_end = _SCRIPT_CLOSE_RE.search(
+                            self.src, el["content_off"]
+                        )
+                        body = self.src[
+                            el["content_off"] : (
+                                m_end.start() if m_end else len(self.src)
+                            )
+                        ]
+                        names = detect_js_hoist_names(body)
+                        if names:
+                            hints["hoist"] = names
+                    self._record(js_ctx, q, closer, hints, pos)
+                else:
+                    self._record("inside script tag", "", "", {}, pos)
+                return
+            if t in _CONSUMING_DOM:
+                self._record(f"inside {t} tag", "", "", {}, pos)
+                return
+        hints = {"in_head": ["1"]} if self.in_head else {}
+        self._record("html body (text content)", "", "", hints, pos)
+
+    # -- parser events ----------------------------------------------------
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        tag = tag.lower()
+        tag_off = self._off()
+        if self.rawtext:
+            raw = self.get_starttag_text() or ""
+            if self.marker in raw:
+                self._record(
+                    f"inside {self.rawtext} tag", "", "", {}, tag_off
+                )
+            return
+        self._attr_occs(tag, attrs, self.get_starttag_text() or "", tag_off)
+        if tag in _VOID_TAGS:
+            return
+        el: dict[str, Any] = {
+            "tag": tag,
+            "content_off": tag_off + len(self.get_starttag_text() or ""),
+            "script_exec": False,
+        }
+        if tag == "script":
+            stype = (dict(attrs).get("type") or "").strip().lower()
+            el["script_exec"] = stype in _EXEC_SCRIPT_TYPES
+        self.stack.append(el)
+        if tag in _RAWTEXT_SWALLOW:
+            self.rawtext = tag
+        if tag == "head":
+            self.in_head = True
+        elif tag == "body":
+            self.in_head = False
+
+    def handle_startendtag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        tag = tag.lower()
+        if self.rawtext:
+            raw = self.get_starttag_text() or ""
+            if self.marker in raw:
+                self._record(
+                    f"inside {self.rawtext} tag", "", "", {}, self._off()
+                )
+            return
+        self._attr_occs(
+            tag, attrs, self.get_starttag_text() or "", self._off()
+        )
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self.rawtext:
+            if tag == self.rawtext:
+                self.rawtext = None
+            return
+        if tag == "head":
+            self.in_head = False
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i]["tag"] == tag:
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data: str) -> None:
+        start = self._off()
+        idx = 0
+        while True:
+            i = data.find(self.marker, idx)
+            if i < 0:
+                return
+            pos = start + i
+            if self.rawtext:
+                self._record(
+                    f"inside {self.rawtext} tag", "", "", {}, pos
+                )
+            else:
+                self._record_text(pos)
+            idx = i + len(self.marker)
+
+    def handle_comment(self, data: str) -> None:
+        if self.marker in data:
+            self._record("html comment", "", "", {}, self._off())
+
+    def handle_decl(self, decl: str) -> None:
+        if self.marker in decl:
+            self._record(
+                "html body (text content)", "", "", {}, self._off()
+            )
+
+    def handle_pi(self, data: str) -> None:
+        if self.marker in data:
+            self._record(
+                "html body (text content)", "", "", {}, self._off()
+            )
+
+
+def detect_contexts_dom(
+    source: str, marker: str
+) -> list[dict[str, Any]]:
+    """DOM-parse `source` and return one context record per `marker`
+    occurrence, in document order:
+
+        {"contexts": [...], "quote": q, "js_closer": closer,
+         "hints": {...}, "pos": absolute_offset}
+
+    Labels use the identical vocabulary as `inspect_reflection_point`, so
+    records can replace lexical output downstream without touching
+    `normalize_contexts` or the composer. An empty list means the parser
+    found no confident occurrences — callers should keep lexical results.
+    """
+    if not source or not marker:
+        return []
+    parser = _ReflectionDomParser(source, marker)
+    try:
+        parser.feed(source)
+        parser.close()
+    except Exception:
+        return []
+    return parser.occs
