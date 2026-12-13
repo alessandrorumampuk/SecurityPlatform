@@ -28,6 +28,10 @@ class LLMClient:
         # API key for paid OpenAI-compatible endpoints (OpenAI, Gemini, etc).
         # Passed explicitly or read from env — never hardcoded.
         self.api_key = api_key or os.environ.get("LLM_API_KEY")
+        # Reasoning models (deepseek-v4.1-flash, o-series) consume part of the
+        # completion budget for thinking — allow a larger budget via env.
+        if os.environ.get("LLM_MAX_TOKENS"):
+            self.max_tokens = int(os.environ["LLM_MAX_TOKENS"])
         # native ollama root (strip trailing /v1 or /api)
         self.ollama = "11434" in self.base_url
         self.root = re.sub(r"/(v1|api)$", "", self.base_url)

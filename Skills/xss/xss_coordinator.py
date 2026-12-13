@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""
+xss_coordinator.py — autonomous XSS assessment, XBOW architecture.
+
+Phases (mirrors idor/coordinator.py):
+  1. DISCOVERY   enumerate injectable surface: URL params + form inputs
+  2. OBJECTIVES  one narrow objective per injection point
+  3. SOLVE       fresh LLM solver per objective, bounded iterations;
+                 deterministic tools do the lifting, independent
+                 zero-LLM validator gates every claim
+  4. REPORT      only validator-confirmed findings
+
+Usage:
+  python3 xss_coordinator.py --url 'http://lab:5050/search?q=x' \
+      --llm-url http://10.40.14.68:30400/v1 --llm-model deepseek-v4.1-flash
+"""
+
+import argparse
+import json
+import re
+import sys
+import os
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, "..", "broken_access_control", "idor"))
+from llm_client import LLMClient  # noqa: E402
+from xss_solver import XssSolver  # noqa: E402
+
+
+def discover_surface(url: str, timeout: int = 15) -> dict:
+    """Deterministic surface map: URL params + form input fields."""
+    req = urllib.request.Request(url, headers={"User-Agent": "xss-coord/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        return {"url_params": [], "form_fields": [], "error": str(e)}
+
+    parts = urllib.parse.urlsplit(url)
+    url_params = [k for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)]
+    fields = set()
+    for form in re.findall(r"<form[^>]*>(.*?)</form>", body, re.S | re.I):
+        for m in re.finditer(r'<(?:input|textarea|select)[^>]*name=["\']?([^"\'>\s]+)', form, re.I):
+            fields.add(m.group(1))
+    return {"url_params": url_params, "form_fields": sorted(fields)}
+
+
+def build_objectives(url: str, surface: dict) -> list[dict]:
+    params = surface["url_params"] or surface["form_fields"][:4]
+    return [{"kind": "xss", "url": url, "param": p} for p in params]
+
+
+def solve_objective(obj: dict, llm: LLMClient, base_host: str) -> dict:
+    solver = XssSolver(obj, llm, obj["url"], allow_hosts={base_host})
+    res = solver.run()
+    return {
+        "objective": f"{obj['url']} [param={obj['param']}]",
+        "kind": obj["kind"],
+        "status": res.status,
+        "iterations": res.iterations,
+        "evidence": res.evidence,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", required=True, help="Page URL (with or without query params)")
+    ap.add_argument("--llm-url", default="http://localhost:11434/v1")
+    ap.add_argument("--llm-model", default="qwen3:8b")
+    ap.add_argument("--max-objectives", type=int, default=4)
+    ap.add_argument("--out", default="xss_coordinator_report.json")
+    args = ap.parse_args()
+
+    base_host = urllib.parse.urlsplit(args.url).hostname
+    llm = LLMClient(args.llm_url, args.llm_model)
+    print("=" * 72)
+    print("XSS COORDINATOR — autonomous assessment")
+    print(f"url={args.url}  model={args.llm_model}")
+    print("=" * 72)
+
+    if not llm.available():
+        print("!! LLM backend unreachable — check --llm-url")
+        sys.exit(2)
+
+    print("\n[1/4] DISCOVERY — mapping injectable surface ...")
+    surface = discover_surface(args.url)
+    print(f"      url_params={surface['url_params']}  form_fields={surface['form_fields']}")
+
+    objectives = build_objectives(args.url, surface)[: args.max_objectives]
+    print(f"\n[2/4] OBJECTIVES — {len(objectives)} injection point(s)")
+    for o in objectives:
+        print(f"       {o['kind']}  param={o['param']}")
+
+    if not objectives:
+        print("\n      no injectable surface found — nothing to solve")
+        json.dump({"target": args.url, "solvers": [], "confirmed_findings": []},
+                  open(args.out, "w"), indent=2)
+        sys.exit(0)
+
+    print("\n[3/4] SOLVE — spawning fresh solvers ...")
+    t0 = time.time()
+    results = []
+    with ThreadPoolExecutor(max_workers=min(4, len(objectives))) as pool:
+        futs = {pool.submit(solve_objective, o, llm, base_host): o for o in objectives}
+        for fut in as_completed(futs):
+            r = fut.result()
+            results.append(r)
+            mark = "🚨" if r["status"] == "confirmed" else "  "
+            print(f"{mark} {r['objective']}  → {r['status']} ({r['iterations']} iter)")
+
+    confirmed = [r["evidence"] for r in results if r["status"] == "confirmed" and r["evidence"]]
+    report = {
+        "target": args.url,
+        "elapsed_s": round(time.time() - t0, 1),
+        "solvers": [{k: v for k, v in r.items() if k != "evidence"} for r in results],
+        "confirmed_findings": confirmed,
+    }
+    with open(args.out, "w") as f:
+        json.dump(report, f, indent=2)
+
+    print(f"\n[4/4] REPORT — {round(time.time() - t0, 1)}s elapsed")
+    if confirmed:
+        print(f"🚨 {len(confirmed)} VALIDATOR-CONFIRMED finding(s):")
+        for c in confirmed:
+            print(f"   [{c['proof_level']}] {c['param']} :: {c['reason']}")
+    else:
+        print("no validator-confirmed findings")
+    print(f"report → {args.out}")
+
+
+if __name__ == "__main__":
+    main()

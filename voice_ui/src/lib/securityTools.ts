@@ -210,8 +210,14 @@ const TOOLS: Record<string, ToolSpec> = {
     build: (a) => {
       if (!a.url) return { error: "parameter 'url' wajib diisi" };
       const out = tmpOut("xss");
+      const llmUrl = process.env.LLM_BASE_URL || "http://localhost:11434/v1";
+      const llmModel = process.env.LLM_MODEL || "qwen3:8b";
       return [
-        { script: "xss/find_surface.py", argv: ["--url", a.url, "--out", out], out },
+        {
+          script: "xss/xss_coordinator.py",
+          argv: ["--url", a.url, "--llm-url", llmUrl, "--llm-model", llmModel, "--out", out],
+          out,
+        },
       ];
     },
     summarize: (outs) => summarizeJson(outs[0].json) || tail(outs[0].stdout),
