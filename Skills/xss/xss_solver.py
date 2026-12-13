@@ -67,6 +67,7 @@ class SolverResult:
         self.status = "exhausted"
         self.iterations = 0
         self.evidence = None
+        self.attempts = []
 
 
 class XssSolver:
@@ -80,6 +81,7 @@ class XssSolver:
         self.history: list[dict] = [{"role": "system", "content": SYS}]
         self.result = SolverResult()
         self._marker = f"xssm{secrets.token_hex(3)}"
+        self.attempts = []
 
     # ---------- deterministic tools ----------
 
@@ -138,6 +140,10 @@ class XssSolver:
     def tool_test_payload(self, param: str, payload: str) -> str:
         probe_url = self._inject(self.url, param, payload)
         status, body = self._request(probe_url)
+        outcome = "verbatim" if body.find(payload) != -1 else \
+                  "html-encoded" if html.escape(payload) in body else \
+                  "mangled" if payload[:8] in body else "absent"
+        self.attempts.append({"payload": payload, "outcome": outcome, "http": status})
         idx = body.find(payload)
         if idx != -1:
             return json.dumps({"outcome": "verbatim", "status": status,
@@ -199,6 +205,7 @@ class XssSolver:
         return json.dumps({"error": f"unknown action {a}"}), False
 
     def run(self) -> SolverResult:
+        self.result.attempts = self.attempts
         brief = (f"Target URL: {self.url}\nObjective: {self.obj.get('kind', 'xss')} — "
                  "find a confirmed XSS. Start by understanding the surface.")
         if self.obj.get("seed_knowledge"):

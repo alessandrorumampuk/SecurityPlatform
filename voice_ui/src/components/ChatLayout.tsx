@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { SquareSplitHorizontal, X, Volume2, VolumeX } from "lucide-react";
 import { Sidebar } from "@/components/Sidebar";
 import { ChatArea } from "@/components/ChatArea";
+import { BotTabs } from "@/components/BotTabs";
 import { ChatProvider } from "@/context/ChatContext";
 
 const SPLIT_STORAGE_KEY = "ai-voice-conversations-split";
@@ -93,6 +94,7 @@ export function ChatLayout() {
             )}
           </button>
         </div>
+        <BotTabs />
         <div className="flex min-h-0 flex-1">
           <ChatArea autoTTS={autoTTS} voiceActive={voiceTarget === "left"} onVoiceToggle={cycleVoice} />
           {split && (

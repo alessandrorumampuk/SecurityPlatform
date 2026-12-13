@@ -312,7 +312,10 @@ export const SECURITY_TOOL_DEFS = [
     type: "function",
     function: {
       name: "xss_scan",
-      description: "Analisis permukaan injeksi XSS (reflected/stored surface) pada sebuah URL.",
+      description:
+        "Jalankan pipeline XSS otonom (probe refleksi deterministik, lalu eskalasi LLM solver bila perlu) pada sebuah URL. " +
+        "Tool ini dieksekusi di mesin pengguna — BISA mengakses localhost dan jaringan internal. " +
+        "Untuk permintaan 'cari/tes XSS di <url>', SELALU panggil tool ini; jangan menjawab dengan panduan manual.",
       parameters: {
         type: "object",
         properties: { url: { type: "string", description: "URL halaman target" } },

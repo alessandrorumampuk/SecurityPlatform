@@ -90,9 +90,13 @@ def deterministic_pass(obj: dict) -> dict:
     if not knowledge["reflected"]:
         return {"confirmed": None, "knowledge": knowledge}
 
+    attempts = []
     for payload in DET_PASS_PAYLOADS:
         ev = {"url": url, "param": param, "payload": payload}
         verdict = xss_validator.validate_xss(ev)
+        attempts.append({"payload": payload, "outcome": verdict["verdict"],
+                         "detail": verdict["reason"]})
+        knowledge["attempts"] = attempts
         if verdict["verdict"] == "confirmed":
             return {"confirmed": {**ev, "proof_level": verdict["level"] + " (det-pass)",
                                   "reason": verdict["reason"], "poc": verdict.get("poc_url")},
@@ -111,6 +115,7 @@ def solve_objective(obj: dict, llm: LLMClient, base_host: str) -> dict:
         "iterations": res.iterations,
         "evidence": res.evidence,
         "solver": "llm",
+        "attempts": res.attempts,
     }
 
 
@@ -158,7 +163,8 @@ def main():
         label = f"{o['url']} [param={o['param']}]"
         if det["confirmed"]:
             results.append({"objective": label, "kind": o["kind"], "status": "confirmed",
-                            "iterations": 0, "evidence": det["confirmed"], "solver": "deterministic"})
+                            "iterations": 0, "evidence": det["confirmed"], "solver": "deterministic",
+                            "attempts": det["knowledge"].get("attempts", [])})
             print(f"🚨 {label}  → confirmed (deterministic, 0 LLM tokens)")
         else:
             o["seed_knowledge"] = json.dumps(det["knowledge"])
@@ -173,6 +179,13 @@ def main():
                 results.append(r)
                 mark = "🚨" if r["status"] == "confirmed" else "  "
                 print(f"{mark} {r['objective']}  → {r['status']} ({r['iterations']} iter, llm)")
+
+    print("\n      —— attempts (VVM-style) ——")
+    for r in results:
+        for a in (r.get("attempts") or [])[:12]:
+            tag = "[V]" if a.get("outcome") in ("confirmed", "verbatim") else "[R]"
+            detail = a.get("detail") or a.get("outcome", "")
+            print(f"      {tag} {a.get('payload','')[:70]}  — {detail[:70]}")
 
     confirmed = [r["evidence"] for r in results if r["status"] == "confirmed" and r["evidence"]]
     report = {
