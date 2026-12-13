@@ -449,7 +449,86 @@ untuk dijalankan agent runtime, merujuk tools di atas.
 
 ---
 
-## 8. Limitasi & Next Step
+## 8. Arsitektur Multi-Agent (XBOW pattern)
+
+Terinspirasi dari arsitektur XBOW (#1 HackerOne leaderboard 2025). Lima file
+baru membentuk versi fleet-based dari pipeline — pipeline monolitik
+(`hunter_llm.py`) tetap ada sebagai referensi.
+
+```mermaid
+flowchart TD
+    subgraph Macro["MACRO — coordinator.py"]
+        C1["discovery crawl"] --> C2["decompose ke objectives sempit"]
+        C2 --> C3["spawn solver per objective"]
+        C3 --> C4["report terverifikasi saja"]
+    end
+
+    subgraph Meso["MESO — solver.py per objective"]
+        S1["fresh context<br/>satu objective"] --> S2["LLM action loop<br/>max ~20 iterasi"]
+        S2 --> S3["retired — tidak pernah reuse"]
+    end
+
+    subgraph Micro["MICRO — LLM-friendly tools"]
+        T1["sweep_ids — enumerasi deterministik"]
+        T2["fetch — raw request ter-safety-check"]
+        T3["write_canary — injeksi canary unik"]
+        T4["submit_evidence — serahkan ke validator"]
+    end
+
+    subgraph Val["VALIDATORS — validator.py, zero LLM"]
+        V1["schema check evidence.py"] --> V2["independent replay ke target"]
+        V2 --> V3{"verdict"}
+        V3 -->|"CONFIRMED"| V4["masuk report"]
+        V3 -->|"REJECTED + reason"| S2
+        V3 -->|"UNVERIFIED"| V5["tidak pernah dilaporkan"]
+    end
+
+    subgraph Safe["SAFETY — safety.py, pre-execution"]
+        X1["host scope enforcement"]
+        X2["method policy: read-solver tidak bisa write"]
+        X3["rate limit + bounded sequence"]
+        X4["audit log JSONL"]
+    end
+
+    C3 --> Meso
+    Meso --> Micro
+    Micro --> Safe
+    T4 --> Val
+```
+
+### Prinsip yang diterapkan
+
+| Prinsip XBOW | Implementasi |
+|---|---|
+| "Creative AI discovers, deterministic logic decides" | solver tidak punya akses ke verdict — `submit_evidence` selalu ke validator non-AI |
+| Evidence dalam format spesifik | `evidence.py` strict schema — klaim malformed ditolak sebelum menyentuh network |
+| Validator me-replay independen | `validator.py` re-request own+foreign object / re-read canary — tidak percaya transcript solver |
+| False positive → feedback loop | alasan REJECTED dikembalikan ke solver: "adapt or give up" |
+| Short-lived solvers, fresh context | satu objective = satu Solver, max 20 iterasi, retired selamanya |
+| Safety checker pre-execution | `safety.py` mem-vet SETIAP request — scope di level kode, bukan prompt |
+| Least privilege | read solver jalan dengan `allow_write=False` — secara fisik tidak bisa write |
+| LLM-friendly tools (micro) | `sweep_ids` mengembalikan tabel kompak — LLM tidak perlu drive HTTP mentah untuk enumerasi |
+
+### Hasil run aktual (64 detik, 6 solver)
+
+```
+read_idor  /api/transcripts/{id}   → CONFIRMED  (10 iter)
+read_idor  /api/invoices/{id}      → CONFIRMED  (2 iter)
+read_idor  /api/orders/{id}        → CONFIRMED  (4 iter — 'Peter Wiener', tanpa owner field!)
+read_idor  /api/v2/documents/{id}  → exhausted  (protected — benar tanpa finding)
+read_idor  /api/notes/{id}         → exhausted  (GET protected — benar tanpa finding)
+write_idor /api/notes/{id}         → CONFIRMED L2 victim read-back  (2 iter)
+```
+
+Skenario tersulit terbukti: di endpoint yang SAMA (`/api/notes/{id}`), read
+protected tapi write vulnerable — read solver gagal dengan jujur, write solver
+mengonfirmasi lewat victim read-back. Write objective-nya sendiri muncul murni
+dari discovery: crawler menangkap `POST /api/notes` → coordinator membuat
+victim mint objek tumbal → spawn write solver.
+
+---
+
+## 9. Limitasi & Next Step
 
 - [ ] POST/PUT body-param mutation lebih dalam (HPP #3, JSON pollution #6)
 - [ ] CSRF token/nonce auto-refresh (wajib untuk target real)

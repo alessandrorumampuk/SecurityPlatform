@@ -32,6 +32,11 @@ Skills/broken_access_control/idor/
 ├── idor_classify.py       ← read-IDOR verdict-table primitive
 ├── idor_write_verify.py   ← write-IDOR canary + verification ladder
 ├── llm_client.py          ← Ollama/vLLM dual-backend client
+├── safety.py              ← pre-execution safety checker (XBOW layer)
+├── evidence.py            ← strict evidence contract for solver claims
+├── validator.py           ← independent non-AI replay validators
+├── solver.py              ← short-lived fresh-context attack solver
+├── coordinator.py         ← orchestrator: discovery → solvers → validators
 └── process.md             ← full process documentation + diagrams
 ```
 
@@ -157,6 +162,11 @@ All in this directory:
 | `idor_classify.py` | per-ID verdict table: FOREIGN_DATA / OWN_DATA / ACCESS_DENIED / NOT_FOUND / ERROR / SAME_AS_OWN |
 | `idor_write_verify.py` | write-IDOR: canary injection + L1/L2/L3 ladder + sacrificial objects + cleanup |
 | `llm_client.py` | Ollama native (`think:false`) + OpenAI-compatible dual backend |
+| `coordinator.py` | **XBOW-style autonomous run**: discovery → narrow objectives → fresh solver per objective → non-AI validators → report |
+| `safety.py` | pre-execution vetting of every action: host scope, method policy, rate limit, bounded sequence, audit log |
+| `evidence.py` | strict claim schema — solvers can't "say vuln", they must submit testable evidence |
+| `validator.py` | zero-LLM independent replay: read-replay diff + write canary ladder |
+| `solver.py` | one narrow objective, fresh context, max ~20 iterations, then retired |
 
 ## Quality bar
 

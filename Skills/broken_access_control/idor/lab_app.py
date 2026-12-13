@@ -114,6 +114,9 @@ DASHBOARD = """
 {% for did in my_documents %}
 <button onclick="loadD({{ did }})">Open document {{ did }}</button>
 {% endfor %}
+<h2>My notes</h2>
+<button onclick="createN()">New note</button>
+<button onclick="loadN()">Read my latest note</button>
 <h2>Profile</h2>
 <button onclick="fetch('/api/me').then(r=>r.json()).then(d=>out(d))">Who am I</button>
 <button onclick="fetch('/api/users/{{ user }}').then(r=>r.json()).then(d=>out(d))">My profile</button>
@@ -130,6 +133,8 @@ function loadT(id){fetch('/api/transcripts/'+id).then(r=>r.json()).then(d=>out(d
 function loadI(id){fetch('/api/invoices/'+id).then(r=>r.json()).then(d=>out(d))}
 function loadO(id){fetch('/api/orders/'+id).then(r=>r.json()).then(d=>out(d))}
 function loadD(id){fetch('/api/v2/documents/'+id).then(r=>r.json()).then(d=>out(d))}
+function createN(){fetch('/api/notes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:' grocery list',body:'milk and eggs'})}).then(r=>r.json()).then(d=>{window._nid=d.id;out(d)})}
+function loadN(){if(window._nid)fetch('/api/notes/'+window._nid).then(r=>r.json()).then(d=>out(d))}
 function searchP(){fetch('/api/profile_search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:'{{ user }}'})}).then(r=>r.json()).then(d=>out(d))}
 </script>
 """
