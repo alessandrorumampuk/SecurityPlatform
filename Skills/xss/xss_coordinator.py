@@ -23,6 +23,8 @@ import os
 import time
 import urllib.parse
 import urllib.request
+import subprocess
+import glob
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -130,6 +132,66 @@ def deterministic_pass(obj: dict) -> dict:
     return {"confirmed": None, "knowledge": knowledge}
 
 
+def engine_pass(url: str, param: str) -> dict:
+    """Deep deterministic pass: run the PROVEN engine chain
+    (send_payloads -> check_reflection -> recommend_payload --verify --loop).
+    This is the same oracle-guided mutation loop that VVM uses — closed
+    feedback that learns filter transforms and re-composes bypasses.
+    Returns confirmed evidence or engine knowledge for LLM escalation."""
+    xss_dir = os.path.dirname(os.path.abspath(__file__))
+    skills_dir = os.path.dirname(xss_dir)
+    log_dir = os.path.join(os.path.dirname(skills_dir), "log")
+    marker = time.time()
+
+    for cmd in ([sys.executable, "send_payloads.py", "--url", url],
+                [sys.executable, "check_reflection.py"]):
+        r = subprocess.run(cmd, cwd=xss_dir, capture_output=True, text=True, timeout=240)
+        if r.returncode != 0:
+            return {"confirmed": None,
+                    "knowledge": {"engine_error": (r.stdout + r.stderr)[-400:]}}
+
+    # --verify needs a literal {xss_testing} placeholder as a param value
+    if "=" in urllib.parse.urlsplit(url).query:
+        verify_url = re.sub(r"=[^&]*$", "={xss_testing}", url)
+    else:
+        verify_url = url.rstrip("/") + "?xss={xss_testing}"
+    r = subprocess.run(
+        [sys.executable, "recommend_payload.py", "--url", verify_url,
+         "--verify", "--loop"],
+        cwd=xss_dir, capture_output=True, text=True, timeout=300)
+
+    reports = [f for f in glob.glob(os.path.join(log_dir, "*xss_recommendation.json"))
+               if os.path.getmtime(f) >= marker - 2]
+    if not reports:
+        reports = sorted(glob.glob(os.path.join(log_dir, "*xss_recommendation.json")),
+                         key=os.path.getmtime)
+    if not reports:
+        return {"confirmed": None,
+                "knowledge": {"engine_error": (r.stdout + r.stderr)[-400:]}}
+
+    rep = json.load(open(max(reports, key=os.path.getmtime)))
+    attempts, verified = [], []
+    for refl in rep.get("reflections", []):
+        for v in refl.get("verification", []):
+            ok = v.get("confidence") == "V"
+            attempts.append({"payload": v.get("payload", ""),
+                             "outcome": "confirmed" if ok else "rejected",
+                             "detail": v.get("evidence", "")})
+            if ok:
+                verified.append(v)
+    knowledge = {"engine": "recommend_payload --verify --loop", "attempts": attempts}
+    if verified:
+        v = verified[0]
+        poc = verify_url.replace("{xss_testing}",
+                                 urllib.parse.quote(v["payload"], safe=""))
+        return {"confirmed": {"url": url, "param": param, "payload": v["payload"],
+                              "proof_level": "R/V verified (deterministic engine)",
+                              "reason": v.get("evidence", ""), "poc": poc},
+                "knowledge": knowledge}
+    knowledge["note"] = "engine exhausted without a [V] verdict"
+    return {"confirmed": None, "knowledge": knowledge}
+
+
 def solve_objective(obj: dict, llm: LLMClient, base_host: str) -> dict:
     solver = XssSolver(obj, llm, obj["url"], allow_hosts={base_host})
     res = solver.run()
@@ -192,9 +254,21 @@ def main():
                             "attempts": det["knowledge"].get("attempts", [])})
             print(f"🚨 {label}  → confirmed (deterministic, 0 LLM tokens)")
         else:
-            o["seed_knowledge"] = json.dumps(det["knowledge"])
-            need_llm.append(o)
-            print(f"   {label}  → pre-pass inconclusive — escalating to LLM")
+            eng = engine_pass(o["url"], o["param"])
+            det_attempts = det["knowledge"].get("attempts", [])
+            det["knowledge"].update(eng.get("knowledge", {}))
+            det["knowledge"]["attempts"] = det_attempts + \
+                eng.get("knowledge", {}).get("attempts", [])
+            if eng["confirmed"]:
+                results.append({"objective": label, "kind": o["kind"], "status": "confirmed",
+                                "iterations": 0, "evidence": eng["confirmed"],
+                                "solver": "engine",
+                                "attempts": det["knowledge"]["attempts"]})
+                print(f"🚨 {label}  → confirmed (deterministic engine, 0 LLM tokens)")
+            else:
+                o["seed_knowledge"] = json.dumps(det["knowledge"])
+                need_llm.append(o)
+                print(f"   {label}  → engine inconclusive — escalating to LLM")
 
     if need_llm and llm_up:
         with ThreadPoolExecutor(max_workers=min(4, len(need_llm))) as pool:
