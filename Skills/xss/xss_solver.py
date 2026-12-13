@@ -201,6 +201,9 @@ class XssSolver:
     def run(self) -> SolverResult:
         brief = (f"Target URL: {self.url}\nObjective: {self.obj.get('kind', 'xss')} — "
                  "find a confirmed XSS. Start by understanding the surface.")
+        if self.obj.get("seed_knowledge"):
+            brief += (f"\n\nKnowledge from the deterministic pre-pass (use it, do not redo it): "
+                      f"{self.obj['seed_knowledge']}")
         self.history.append({"role": "user", "content": brief})
         for i in range(1, MAX_ITER + 1):
             self.result.iterations = i
