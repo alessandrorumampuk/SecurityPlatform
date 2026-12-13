@@ -10,6 +10,7 @@ Graceful: available() returns False when no server is up.
 """
 
 import json
+import os
 import re
 import requests
 
@@ -18,19 +19,26 @@ THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
 class LLMClient:
     def __init__(self, base_url="http://localhost:11434/v1",
-                 model="qwen3:8b", timeout=120, max_tokens=512):
+                 model="qwen3:8b", timeout=120, max_tokens=512,
+                 api_key=None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
         self.max_tokens = max_tokens
+        # API key for paid OpenAI-compatible endpoints (OpenAI, Gemini, etc).
+        # Passed explicitly or read from env — never hardcoded.
+        self.api_key = api_key or os.environ.get("LLM_API_KEY")
         # native ollama root (strip trailing /v1 or /api)
         self.ollama = "11434" in self.base_url
         self.root = re.sub(r"/(v1|api)$", "", self.base_url)
 
+    def _headers(self):
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+
     def available(self) -> bool:
         try:
             url = f"{self.root}/api/tags" if self.ollama else f"{self.base_url}/models"
-            return requests.get(url, timeout=5).status_code == 200
+            return requests.get(url, headers=self._headers(), timeout=5).status_code == 200
         except Exception:
             return False
 
@@ -57,6 +65,7 @@ class LLMClient:
                 json={"model": self.model, "messages": msgs,
                       "temperature": temperature,
                       "max_tokens": self.max_tokens, "stream": False},
+                headers=self._headers(),
                 timeout=self.timeout)
             r.raise_for_status()
             m = r.json()["choices"][0]["message"]
