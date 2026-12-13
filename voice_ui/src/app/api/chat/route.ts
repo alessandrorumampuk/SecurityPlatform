@@ -209,6 +209,34 @@ export async function POST(req: NextRequest) {
       }
 
       try {
+        // Deterministic scan-intent routing: when the user explicitly asks to
+        // scan/test a URL for a known vuln class, do not leave the choice to
+        // the model — instruct it to call the matching tool first.
+        if (bot.securityTools) {
+          const lastUser = [...body.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+          const urlM = lastUser.match(/https?:\/\/[^\s"'<>]+|localhost(?::\d+)?(?:\/[^\s"'<>]*)?/i);
+          const intent: [RegExp, string][] = [
+            [/idor|bola|broken.?access/i, "idor_scan"],
+            [/xss|cross.?site/i, "xss_scan"],
+            [/csrf/i, "csrf_scan"],
+            [/info.?leak|information.?disclosure|kebocoran/i, "infoleak_scan"],
+            [/directory.?listing|dir.?listing/i, "dir_listing"],
+            [/subdomain/i, "find_subdomains"],
+          ];
+          const scanVerbs = /scan|cari|deteksi|tes|test|check|cek|temukan/i;
+          if (urlM && scanVerbs.test(lastUser)) {
+            for (const [re, tool] of intent) {
+              if (re.test(lastUser)) {
+                messages.push({
+                  role: "user",
+                  content: `PERINTAH SISTEM: Permintaan ini adalah scan keamanan. Panggil tool ${tool} SEKARANG dengan target "${urlM[0]}". DILARANG memakai web_search, DILARANG menjawab dengan panduan manual, DILARANG mengklaim tidak bisa mengakses target — tool berjalan di mesin pengguna.`,
+                });
+                break;
+              }
+            }
+          }
+        }
+
         // Tool-calling loop (streamed) to resolve any web searches first.
         // We stream the tool-decision round so the user sees the model's
         // reasoning process in real-time instead of a blank screen during
