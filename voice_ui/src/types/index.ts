@@ -33,6 +33,8 @@ export interface Bot {
   description: string;
   systemPrompt: string;
   webSearch: boolean;
+  /** Enables SecurityPlatform skill tools (idor_scan, xss_scan, dsb). */
+  securityTools?: boolean;
 }
 
 /** Shape of a message sent to the /api/chat endpoint. */

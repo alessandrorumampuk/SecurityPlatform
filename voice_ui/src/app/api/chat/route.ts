@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { chatCompletion, type GlmMessage, type ToolCall } from "@/lib/glm";
 import { ollamaChatCompletion, type OllamaMessage } from "@/lib/ollama";
 import { webSearch, isTimeSensitiveQuery } from "@/lib/webSearch";
+import { SECURITY_TOOL_DEFS, ScopeGuard, isSecurityTool, runSecurityTool } from "@/lib/securityTools";
 import { getBot } from "@/lib/bots";
 import { embedText, retrieveChunks } from "@/lib/rag";
 import { getDocument } from "@/lib/documentStore";
@@ -80,7 +81,20 @@ export async function POST(req: NextRequest) {
   }
 
   const bot = getBot(body.botId);
-  const tools = bot.webSearch ? [WEB_SEARCH_TOOL] : undefined;
+  const tools = [
+    ...(bot.webSearch ? [WEB_SEARCH_TOOL] : []),
+    ...(bot.securityTools ? SECURITY_TOOL_DEFS : []),
+  ];
+  const hasTools = tools.length > 0;
+
+  // Deterministic scope: only domains the user named (plus related
+  // subdomains discovered in tool output) may be tested.
+  const scope = ScopeGuard.fromUserText(
+    body.messages
+      .filter((m) => m.role === "user")
+      .map((m) => m.content)
+      .join("\n")
+  );
 
   // `backend` is mutable: if the user selected B200 (GLM) but it's currently
   // unreachable/erroring, we automatically switch to the local Macbook
@@ -199,8 +213,9 @@ export async function POST(req: NextRequest) {
         // We stream the tool-decision round so the user sees the model's
         // reasoning process in real-time instead of a blank screen during
         // the 2+ minutes that GLM 5.3 Flash spends thinking on complex prompts.
-        if (tools) {
-          for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        if (hasTools) {
+          const maxRounds = bot.securityTools ? MAX_TOOL_ROUNDS + 2 : MAX_TOOL_ROUNDS;
+          for (let round = 0; round < maxRounds; round++) {
             const res = await robustChatCompletion({ messages, tools, stream: true, maxTokens: 2048, reasoningEffort: "low" });
             reportFallbackIfNeeded();
             if (!res.ok || !res.body) {
@@ -282,6 +297,34 @@ export async function POST(req: NextRequest) {
 
             // Execute each requested tool call.
             for (const call of toolCalls) {
+              if (isSecurityTool(call.function.name)) {
+                controller.enqueue(
+                  encodeEvent({ type: "status", message: `Menjalankan tool keamanan: ${call.function.name}` })
+                );
+                const result = await runSecurityTool(
+                  call.function.name,
+                  call.function.arguments,
+                  scope,
+                  (msg) => controller.enqueue(encodeEvent({ type: "status", message: msg }))
+                );
+                const related = scope.absorbOutput(result.raw);
+                if (related.length > 0) {
+                  controller.enqueue(
+                    encodeEvent({
+                      type: "status",
+                      message: `Subdomain terkait dalam scope ditemukan: ${related.join(", ")}`,
+                    })
+                  );
+                }
+                messages.push({
+                  role: "tool",
+                  tool_call_id: call.id,
+                  name: call.function.name,
+                  content: result.text,
+                });
+                continue;
+              }
+
               if (call.function.name !== "web_search") {
                 messages.push({
                   role: "tool",
@@ -356,11 +399,11 @@ export async function POST(req: NextRequest) {
         // "tool-calling mode" and emit only reasoning with no content. We add a
         // user message that forces the model to synthesize a final answer from
         // the gathered search results.
-        if (tools) {
+        if (hasTools) {
           messages.push({
             role: "user",
             content:
-              "Berdasarkan hasil pencarian di atas, berikan jawaban lengkap dan terstruktur untuk pertanyaan saya. Jangan melakukan pencarian lagi — gunakan hasil yang sudah ada atau pengetahuan Anda sendiri jika hasil pencarian tidak lengkap. JANGAN sertakan daftar sumber di akhir jawaban karena sistem akan menampilkannya secara otomatis.",
+              "Berdasarkan hasil tool di atas (pencarian web dan/atau hasil security scan), berikan jawaban lengkap dan terstruktur untuk pertanyaan saya. Jangan memanggil tool lagi — gunakan hasil yang sudah ada atau pengetahuan Anda sendiri jika hasil tidak lengkap. Jika ada temuan keamanan, jelaskan temuan, severity, dan buktinya. JANGAN sertakan daftar sumber di akhir jawaban karena sistem akan menampilkannya secara otomatis.",
           });
         }
 
