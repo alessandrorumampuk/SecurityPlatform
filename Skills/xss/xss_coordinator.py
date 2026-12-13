@@ -147,14 +147,23 @@ def engine_pass(url: str, param: str) -> dict:
                 [sys.executable, "check_reflection.py"]):
         r = subprocess.run(cmd, cwd=xss_dir, capture_output=True, text=True, timeout=240)
         if r.returncode != 0:
-            return {"confirmed": None,
-                    "knowledge": {"engine_error": (r.stdout + r.stderr)[-400:]}}
+            err = (r.stdout + r.stderr)[-400:]
+            print(f"   ⚠ engine step failed ({os.path.basename(cmd[1])}): {err[-200:]}")
+            return {"confirmed": None, "knowledge": {"engine_error": err}}
 
-    # --verify needs a literal {xss_testing} placeholder as a param value
-    if "=" in urllib.parse.urlsplit(url).query:
-        verify_url = re.sub(r"=[^&]*$", "={xss_testing}", url)
+    # --verify needs a literal {xss_testing} placeholder as the OBJECTIVE
+    # param's value — never a guessed param name: injecting into a param the
+    # page does not reflect produces a false "inconclusive" for bare URLs.
+    parts = urllib.parse.urlsplit(url)
+    pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if any(k == param for k, _ in pairs):
+        pairs = [(k, "{xss_testing}" if k == param else v) for k, v in pairs]
     else:
-        verify_url = url.rstrip("/") + "?xss={xss_testing}"
+        pairs.append((param, "{xss_testing}"))
+    enc = urllib.parse.urlencode(pairs).replace(
+        urllib.parse.quote("{xss_testing}", safe=""), "{xss_testing}")
+    verify_url = urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, enc, parts.fragment))
     r = subprocess.run(
         [sys.executable, "recommend_payload.py", "--url", verify_url,
          "--verify", "--loop"],

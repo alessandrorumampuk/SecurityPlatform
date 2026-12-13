@@ -1,4 +1,4 @@
-import { spawn } from "child_process";
+import { spawn, execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -13,7 +13,25 @@ import path from "path";
 const SKILLS_DIR = process.env.SECURITY_SKILLS_DIR
   ? path.resolve(process.env.SECURITY_SKILLS_DIR)
   : path.resolve(process.cwd(), "../Skills");
-const PYTHON_BIN = process.env.PYTHON_BIN || "python3";
+function resolvePythonBin(): string {
+  if (process.env.PYTHON_BIN) return process.env.PYTHON_BIN;
+  // The Skills engine requires Python >= 3.10 (dataclass(slots=True) etc).
+  // Bare "python3" resolves against this server's PATH, which on macOS often
+  // yields the system Python 3.9 — probe candidates and pick a capable one.
+  const candidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "python3"];
+  for (const candidate of candidates) {
+    try {
+      execFileSync(candidate, ["-c", "import sys; assert sys.version_info >= (3, 10)"], {
+        stdio: "ignore",
+      });
+      return candidate;
+    } catch {
+      // candidate missing or too old — try the next one
+    }
+  }
+  return "python3";
+}
+const PYTHON_BIN = resolvePythonBin();
 const OUTPUT_TAIL_CHARS = 6000;
 
 // Second-level public suffixes where the registrable domain has 3 labels.
